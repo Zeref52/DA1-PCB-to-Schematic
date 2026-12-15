@@ -278,6 +278,9 @@ function renderCompTable() {
 
 // ======================================================================= Bước 4: phân tích, hiển thị
 $('btnAnalyze').onclick = async () => {
+  if (!state.components.length &&
+      !confirm('Chưa khoanh linh kiện nào (Bước 3) hoặc chưa mở meta.json.\n' +
+               'Nếu phân tích ngay, mọi chân sẽ bị coi là điểm đo (TP) và schematic sẽ trống.\nVẫn phân tích?')) return;
   $('status').textContent = 'Đang phân tích...';
   try {
     const r = await post('/api/analyze-images');
