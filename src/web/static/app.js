@@ -86,7 +86,8 @@ function displayResults() {
     });
   });
   // Schematic
-  $('schematicSVGContainer').innerHTML = result.schematic_svg || '';
+  // schematic có dây nối (mặc định); bản nhãn net cũ vẫn giữ trong result.schematic_svg
+  $('schematicSVGContainer').innerHTML = result.schematic_wired_svg || result.schematic_svg || '';
 
   drawPCB();
 }

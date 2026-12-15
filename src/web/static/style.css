@@ -203,3 +203,9 @@ button:disabled {
   padding: 10px;
   box-sizing: border-box;
 }
+
+/* thanh chuyển giữa hai nhánh đầu vào */
+nav.modes { display: flex; gap: 6px; margin-bottom: 10px; }
+nav.modes a { padding: 6px 12px; border: 1px solid #b31b2c; border-radius: 4px; color: #b31b2c; text-decoration: none; }
+nav.modes a.active { background: #b31b2c; color: #fff; }
+#schematicSVGContainer { overflow: auto; }

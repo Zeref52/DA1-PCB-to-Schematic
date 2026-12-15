@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vẽ lại schematic từ ảnh chụp bo mạch</title>
+  <link rel="stylesheet" href="/static/image.css" />
+</head>
+<body>
+<header>
+  <h1>Vẽ lại schematic từ ảnh chụp bo mạch 2 lớp</h1>
+  <nav class="modes"><a href="/">Đầu vào: file Gerber</a><a class="active" href="/image">Đầu vào: ảnh chụp bo mạch</a></nav>
+</header>
+
+<section class="card">
+  <h2>Bước 1. Chọn hoặc chụp ảnh</h2>
+  <div class="row">
+    <div class="pick"><b>Mặt trên (top)</b><br>
+      <label class="btn">Chọn ảnh<input type="file" id="fTop" accept="image/*" hidden /></label>
+      <label class="btn">Chụp ảnh<input type="file" id="cTopCam" accept="image/*" capture="environment" hidden /></label>
+      <span id="nameTop" class="muted">chưa có ảnh</span></div>
+    <div class="pick"><b>Mặt dưới (bottom)</b><br>
+      <label class="btn">Chọn ảnh<input type="file" id="fBot" accept="image/*" hidden /></label>
+      <label class="btn">Chụp ảnh<input type="file" id="cBotCam" accept="image/*" capture="environment" hidden /></label>
+      <span id="nameBot" class="muted">chưa có ảnh</span></div>
+  </div>
+  <div class="row">
+    <label>Kích thước bo (mm, không bắt buộc): rộng <input type="number" id="bw" step="0.1" class="num" />
+      cao <input type="number" id="bh" step="0.1" class="num" /></label>
+    <label class="btn">Mở cấu hình (meta.json)<input type="file" id="fMeta" accept=".json" hidden /></label>
+    <button id="btnSaveMeta">Lưu cấu hình</button>
+  </div>
+  <p class="hint">Chụp thẳng góc, đủ sáng, tránh chói. Mặt dưới: lật bo <b>trái ↔ phải</b> (quanh trục dọc) rồi chụp.
+    "Lưu cấu hình" giữ lại 4 góc, hộp linh kiện, chân 1 và các nét sửa để lần sau không phải làm lại.</p>
+</section>
+
+<section class="card">
+  <h2>Bước 2. Bấm 4 góc bo trên mỗi ảnh</h2>
+  <p class="hint">Thứ tự <b>trên-trái → trên-phải → dưới-phải → dưới-trái</b> theo đúng ảnh. Kính lúp hiện khi rê chuột;
+    kéo một góc đã đặt để chỉnh lại.</p>
+  <div class="row two">
+    <div><div class="cap">Top <button data-reset="top">Làm lại</button> <span id="nTop">0/4</span></div>
+      <div class="wrap"><canvas id="cTop"></canvas><canvas class="loupe" id="lTop"></canvas></div></div>
+    <div><div class="cap">Bottom <button data-reset="bottom">Làm lại</button> <span id="nBot">0/4</span></div>
+      <div class="wrap"><canvas id="cBot"></canvas><canvas class="loupe" id="lBot"></canvas></div></div>
+  </div>
+  <button id="btnRectify" class="primary">Nắn thẳng ảnh</button>
+</section>
+
+<section class="card">
+  <h2>Bước 3. Khoanh linh kiện, chọn chân 1, sửa mặt nạ đồng</h2>
+  <div class="row toolbar">
+    <span>Xem: <button id="vTop" class="active">Top</button><button id="vBot">Bottom</button></span>
+    <label><input type="checkbox" id="showMask" /> Mặt nạ đồng</label>
+    <span class="sep"></span>
+    <span>Công cụ:
+      <button data-tool="box" class="active" title="Kéo để khoanh linh kiện; kéo hộp để dời, kéo góc hộp để đổi cỡ">▭ Khoanh / sửa hộp</button>
+      <button data-tool="pin1" title="Bấm vào chân 1 của linh kiện">① Chọn chân 1</button>
+      <button data-tool="add" title="Tô thêm đồng (nối chỗ bị đứt)">✎ Tô đồng</button>
+      <button data-tool="erase" title="Xoá đồng (cắt chỗ bị dính)">⌫ Xoá đồng</button>
+    </span>
+    <label>Cỡ cọ <input type="range" id="brush" min="2" max="30" value="6" /></label>
+    <button id="btnUndo">Hoàn tác nét cọ</button>
+  </div>
+  <div class="row toolbar">
+    <label>Ngưỡng đồng <input type="range" id="pOff" min="-40" max="40" value="0" /> <span id="pOffV">0</span></label>
+    <label>Kênh màu <select id="pChan"><option value="auto">tự động</option><option value="L">độ sáng (bo phủ mặt nạ)</option>
+      <option value="a">đỏ ↔ xanh (bo đồng trần)</option><option value="b">vàng ↔ lam</option></select></label>
+    <label><input type="checkbox" id="pInv" /> Đảo đồng/nền</label>
+    <label>In lụa <select id="pSilk"><option value="cut">coi là không có đồng</option><option value="inpaint">lấp màu xung quanh</option></select></label>
+    <span id="segInfo" class="muted"></span>
+  </div>
+  <p class="hint" id="toolHint">Kéo chuột để khoanh một linh kiện rồi nhập tên (R1, U2…). Bấm vào hộp để chọn, Delete để xoá.</p>
+  <div class="draw"><canvas id="cFlat"></canvas></div>
+  <table id="tComp"><thead><tr><th>Tên</th><th>Giá trị</th><th>Chân 1</th><th>Vùng (0..1)</th><th></th></tr></thead><tbody></tbody></table>
+  <button id="btnAnalyze" class="primary">Phân tích</button> <span id="status"></span>
+</section>
+
+<section class="card" id="result" hidden>
+  <h2>Kết quả</h2>
+  <div id="summary"></div>
+  <div class="row toolbar">
+    <span>Mặt: <button id="rTop" class="active">Top</button><button id="rBot">Bottom</button></span>
+    <span>Hiện: <label><input type="checkbox" id="lyIsl" checked /> đảo đồng</label>
+      <label><input type="checkbox" id="lyPin" checked /> số chân</label>
+      <label><input type="checkbox" id="lyVia" checked /> via</label>
+      <label><input type="checkbox" id="lyComp" checked /> linh kiện</label></span>
+    <button id="btnClear">Bỏ tô sáng</button>
+  </div>
+  <div class="row toolbar">
+    <button id="dlJson">Tải JSON</button><button id="dlCsv">Tải netlist CSV</button>
+    <button id="dlSvg">Tải schematic SVG</button><button id="dlOv">Tải ảnh chú thích</button>
+  </div>
+  <div class="row two">
+    <div><div class="board"><img id="ovImg" /><svg id="ovSvg"></svg></div><div id="info" class="info muted">Bấm vào một đảo đồng hoặc một chân để xem chi tiết.</div></div>
+    <div class="scroll">
+      <table id="tNet"><thead><tr><th>Net</th><th>Chân</th><th>Đường đi: đảo đồng →(via / chân xuyên lỗ)→ đảo đồng</th></tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+  <h3>Đảo đồng (đường dây)</h3>
+  <div class="scroll short"><table id="tIsl"><thead><tr><th>Số</th><th>Mặt</th><th>Net</th><th>Diện tích (mm²)</th><th>Nối các chân</th><th>Linh kiện</th><th>Via</th></tr></thead><tbody></tbody></table></div>
+  <h3>Schematic</h3>
+  <div id="sch" class="sch"></div>
+</section>
+
+<script src="/static/image.js"></script>
+</body>
+</html>

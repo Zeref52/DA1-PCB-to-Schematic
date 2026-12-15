@@ -1,2 +1,50 @@
 # DA1-PCB-to-Schematic
-Đồ án 1: Phần mềm hỗ trợ trích xuất netlist và vẽ lại schematic từ file thiết kế PCB (Gerber/PCB file).
+
+Đồ án 1 – Trường Điện – Điện tử, ĐHBK Hà Nội. GVHD: TS. Đào Việt Hùng.
+Nhóm: Nguyễn Thành Đạt (20233305), Nguyễn Ngọc Hà (20233376).
+
+**Phần mềm hỗ trợ vẽ lại schematic từ PCB** (thiết kế ngược mạch in 2 lớp). Hai kiểu đầu vào:
+
+| Nhánh | Đầu vào | Đầu ra |
+|---|---|---|
+| Gerber | File .zip: Gerber X2 (2 lớp đồng), file khoan, file vị trí linh kiện, courtyard | Netlist, schematic có dây nối, điểm đánh giá |
+| Ảnh chụp | 2 ảnh chụp bo thật (mặt trên, mặt dưới) | Linh kiện, chân, đảo đồng, via, net được đánh số; đường đi của từng net; schematic có dây nối |
+
+## Cài đặt
+
+```
+python -m venv .venv
+.venv\Scripts\activate          (Windows)   |   source .venv/bin/activate   (Linux/macOS)
+pip install -r requirements.txt
+```
+
+## Chạy
+
+| Việc | Lệnh |
+|---|---|
+| Giao diện web | `python -m src.web.app` rồi mở http://127.0.0.1:5000 (Gerber) hoặc http://127.0.0.1:5000/image (ảnh chụp) |
+| Nhánh Gerber bằng dòng lệnh | `python run.py data/boards/ecc83/gerber` |
+| Nhánh ảnh bằng dòng lệnh | `python run_image.py <thư mục có top.jpg, bottom.jpg, meta.json>` |
+| Tạo ảnh thử có đáp án | `python tools/make_photos.py data/boards/sonde_xilinx/gerber out/sonde [green\|bare\|populated]` |
+| Chấm điểm ảnh thử | `python tools/eval_photos.py out/sonde` |
+| Kiểm thử tự động | `pytest -q` |
+
+## Quy trình nhánh ảnh chụp
+
+1. Chụp mặt trên; lật bo **trái ↔ phải** (quanh trục dọc) rồi chụp mặt dưới. Chụp thẳng góc, đủ sáng, tránh chói.
+2. Bấm 4 góc bo trên mỗi ảnh (trên-trái → trên-phải → dưới-phải → dưới-trái). Có kính lúp, kéo để chỉnh.
+3. Nắn thẳng ảnh; kiểm tra mặt nạ đồng, chỉnh ngưỡng/kênh màu nếu cần.
+4. Khoanh từng linh kiện và đặt tên (R1, U1…); bấm chọn chân 1 nếu cần; dùng cọ tô/xoá đồng để sửa chỗ nhận sai.
+5. Phân tích → xem đảo đồng (T1… mặt trên, B1… mặt dưới), via (V1…), net (N1…), đường đi, schematic; tải JSON/CSV/SVG.
+
+## Cấu trúc mã nguồn
+
+```
+src/core/        nhánh Gerber: loader, geometry (đảo đồng), netlist (tìm net, gán linh kiện), evaluate (chấm điểm)
+src/image/       nhánh ảnh: segment (nắn thẳng, tách đồng/pad/lỗ), analyze (ghép hai mặt, đánh số, đường đi), render (ảnh chú thích)
+src/schematic/   render (schematic nhãn net), wired (schematic có dây nối)
+src/web/         Flask API + giao diện
+tools/           tạo ảnh thử từ Gerber, chấm điểm nhánh ảnh
+tests/           kiểm thử tự động
+data/boards/     bo mẫu KiCad (ecc83, sonde_xilinx)
+```
