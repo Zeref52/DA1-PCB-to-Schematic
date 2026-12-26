@@ -41,3 +41,7 @@ tr.sel { background: #ffe9c7; }
 .sch svg [data-net].dim { opacity: .12; }
 .sch svg [data-net].hl { stroke-width: 3 !important; }
 #status { color: #b31b2c; font-weight: bold; }
+
+td.sug { color: #e65100; font-style: italic; }
+.warn { color: #b71c1c; font-weight: bold; margin: 4px 0; }
+.warn:empty { display: none; }

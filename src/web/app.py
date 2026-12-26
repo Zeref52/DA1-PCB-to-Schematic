@@ -1,6 +1,8 @@
 """API cho front end.
 - POST /api/analyze          : file .zip Gerber -> netlist + schematic (nhánh Gerber)
+- POST /api/find-corners     : 1–2 ảnh -> gợi ý 4 góc bo cho mỗi ảnh
 - POST /api/rectify          : 2 ảnh + 4 góc bo -> ảnh đã nắn thẳng (để người dùng khoanh linh kiện)
+- POST /api/suggest-components : 2 ảnh + 4 góc -> các hộp linh kiện gợi ý (gom chân theo quy luật footprint)
 - POST /api/analyze-images   : 2 ảnh + 4 góc + hộp linh kiện -> netlist, đảo đồng, via, đường đi, schematic có dây
 """
 import tempfile, zipfile
@@ -17,6 +19,10 @@ import numpy as np
 from src.image.analyze import analyze as analyze_photos, route_text
 from src.image.segment import DEFAULT_PARAMS, rectify, output_size, segment, apply_edits
 from src.image.render import overlay, to_jpg_b64
+from src.image.corners import find_corners
+from src.image.align import rectify_pair
+from src.image.suggest import suggest as suggest_components
+from src.core import export as kexport
 
 app = Flask(__name__)
 
@@ -47,6 +53,7 @@ def analyze():
             result['score'] = None
         result['schematic_svg'] = render_svg(result)
         result['schematic_wired_svg'] = render_wired_svg(*from_gerber_result(result))
+        result['kicad_netlist'] = kexport.from_gerber_result(result, f.filename)
         result['layers_svg'] = {'top': str(board['top'].to_svg()), 'bottom': str(board['bottom'].to_svg())}
     return jsonify(result)
 
@@ -77,6 +84,24 @@ def _meta():
         raise ValueError('Trường meta không phải JSON hợp lệ')
 
 
+@app.post('/api/find-corners')
+def api_find_corners():
+    """Tự tìm 4 góc bo trên từng ảnh gửi lên (gợi ý, người dùng kiểm tra và chỉnh lại)."""
+    try:
+        imgs = _read_images()
+        if not imgs:
+            return jsonify(error='Hãy chọn ảnh trước'), 400
+        out = {}
+        for side, img in imgs.items():
+            c, score = find_corners(img)
+            out[side] = {'corners': c, 'score': score}
+        return jsonify(out)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    except Exception as e:
+        return jsonify(error=f'Lỗi tìm góc: {e}'), 422
+
+
 @app.post('/api/rectify')
 def api_rectify():
     """Nắn thẳng ảnh theo 4 góc, trả ảnh JPEG base64 (mặt bottom đã lật để trùng toạ độ mặt top)."""
@@ -89,25 +114,41 @@ def api_rectify():
             return jsonify(error='Cần ảnh và 4 góc bo'), 400
         W, H = output_size(ref, board_mm, ppm)
         out = {'width': W, 'height': H}
-        for side, img in imgs.items():
-            if corners.get(side):
-                flat = rectify(img, corners[side], (W, H))
-                if side == 'bottom':
-                    flat = cv2.flip(flat, 1)
-                out[side] = to_jpg_b64(flat)
-                prm = {**DEFAULT_PARAMS, **(meta.get('params') or {}), 'px_per_mm': ppm if board_mm else W / 100.0}
-                comps = meta.get('components') or []
-                prm['_boxes'] = [[min(c['box'][0], c['box'][2]) * W, min(c['box'][1], c['box'][3]) * H,
-                                  max(c['box'][0], c['box'][2]) * W, max(c['box'][1], c['box'][3]) * H] for c in comps]
-                seg = segment(flat, prm)
-                mask = apply_edits(seg['copper'], (meta.get('edits') or {}).get(side))
-                out[side + '_mask'] = to_jpg_b64(mask)
-                out[side + '_info'] = {'channel': seg['channel'], 'contrast': round(seg['contrast'], 1)}
+        prm0 = {**DEFAULT_PARAMS, **(meta.get('params') or {}), 'px_per_mm': ppm if board_mm else W / 100.0}
+        flats, out['align'] = rectify_pair(imgs.get('top'), imgs.get('bottom'), corners, (W, H), prm0)
+        for side, flat in flats.items():
+            out[side] = to_jpg_b64(flat)
+            prm = dict(prm0)
+            comps = meta.get('components') or []
+            prm['_boxes'] = [[min(c['box'][0], c['box'][2]) * W, min(c['box'][1], c['box'][3]) * H,
+                              max(c['box'][0], c['box'][2]) * W, max(c['box'][1], c['box'][3]) * H] for c in comps]
+            seg = segment(flat, prm)
+            mask = apply_edits(seg['copper'], (meta.get('edits') or {}).get(side))
+            out[side + '_mask'] = to_jpg_b64(mask)
+            out[side + '_info'] = {'channel': seg['channel'], 'contrast': round(seg['contrast'], 1),
+                                   'glare_pct': seg['glare_pct']}
         return jsonify(out)
     except ValueError as e:
         return jsonify(error=str(e)), 400
     except Exception as e:
         return jsonify(error=f'Lỗi xử lý ảnh: {e}'), 422
+
+
+@app.post('/api/suggest-components')
+def api_suggest_components():
+    """Gợi ý hộp linh kiện (nét đứt trên giao diện); người dùng đặt tên thật, xoá hoặc sửa."""
+    try:
+        imgs, meta = _read_images(), _meta()
+        corners = meta.get('corners', {})
+        if not imgs or not (corners.get('top') or corners.get('bottom')):
+            return jsonify(error='Cần ảnh và 4 góc bo'), 400
+        s = suggest_components(imgs.get('top'), imgs.get('bottom'), corners, meta.get('board_mm'),
+                               meta.get('params'), meta.get('components'))
+        return jsonify(suggestions=s)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    except Exception as e:
+        return jsonify(error=f'Lỗi gợi ý linh kiện: {e}'), 422
 
 
 @app.post('/api/analyze-images')
@@ -128,6 +169,7 @@ def api_analyze_images():
     out['images'] = {side: to_jpg_b64(sd['img']) for side, sd in r['_sides'].items()}
     out['overlays'] = {side: to_jpg_b64(overlay(r, side)) for side in r['_sides']}
     out['schematic_wired_svg'] = render_wired_svg(*from_image_result(r))
+    out['kicad_netlist'] = kexport.from_image_result(r, 'anh chup bo mach')
     return app.response_class(json.dumps(out, ensure_ascii=False, default=float), mimetype='application/json')
 
 

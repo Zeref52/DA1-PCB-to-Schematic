@@ -93,24 +93,41 @@ def compose(cu, mask_open, silk, holes, board, style='green', bodies=None):
     return img
 
 
-def photo_effects(flat, rng, out_size=(4000, 3000)):
-    """Đặt ảnh phẳng lên khung ảnh lớn với méo phối cảnh, đổ sáng, nhiễu, mờ."""
+def photo_effects(flat, rng, out_size=(4000, 3000), hard=None):
+    """Đặt ảnh phẳng lên khung ảnh lớn với méo phối cảnh, đổ sáng, nhiễu, mờ.
+    hard: điều kiện chụp khó – 'glare' (vệt chói đèn), 'tilt' (chụp nghiêng mạnh),
+          'lowres' (ảnh nhỏ 1600x1200, mờ hơn, nén JPEG mạnh)."""
     h, w = flat.shape[:2]
+    if hard == 'lowres':
+        out_size = (1600, 1200)
     W, H = out_size
     scale = min(W * 0.78 / w, H * 0.78 / h)
     cx, cy = W / 2, H / 2
     bw, bh = w * scale, h * scale
-    jit = lambda: rng.uniform(-0.04, 0.04) * min(bw, bh)
+    amp = 0.13 if hard == 'tilt' else 0.04
+    jit = lambda: rng.uniform(-amp, amp) * min(bw, bh)
     dst = np.float32([[cx - bw / 2 + jit(), cy - bh / 2 + jit()], [cx + bw / 2 + jit(), cy - bh / 2 + jit()],
                       [cx + bw / 2 + jit(), cy + bh / 2 + jit()], [cx - bw / 2 + jit(), cy + bh / 2 + jit()]])
+    if hard == 'tilt':                       # nghiêng hẳn về một phía: cạnh xa ngắn lại rõ rệt
+        k = rng.choice([0, 1, 2, 3])
+        a, b = [(0, 1), (1, 2), (2, 3), (3, 0)][k]
+        mid = (dst[a] + dst[b]) / 2
+        dst[a] = mid + (dst[a] - mid) * 0.8
+        dst[b] = mid + (dst[b] - mid) * 0.8
     src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
     M = cv2.getPerspectiveTransform(src, dst)
     out = cv2.warpPerspective(flat, M, (W, H), borderValue=(60, 70, 80))
-    yy, xx = np.mgrid[0:H, 0:W]
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
     light = 0.85 + 0.25 * (xx / W) * (1 - 0.3 * yy / H)
-    out = np.clip(out.astype(np.float32) * light[..., None], 0, 255)
-    out += rng.normal(0, 6, out.shape)
-    out = cv2.GaussianBlur(np.clip(out, 0, 255).astype(np.uint8), (3, 3), 0)
+    out = out.astype(np.float32) * light[..., None]
+    if hard == 'glare':                      # vệt chói: vùng sáng gần trắng, mềm dần ra ngoài
+        for _ in range(2):
+            gx, gy = rng.uniform(0.3, 0.7) * W, rng.uniform(0.3, 0.7) * H
+            sx, sy = rng.uniform(0.04, 0.08) * W, rng.uniform(0.03, 0.06) * H
+            g = np.exp(-(((xx - gx) / sx) ** 2 + ((yy - gy) / sy) ** 2))
+            out = out + 200 * g[..., None]
+    out = np.clip(out + rng.normal(0, 6, out.shape), 0, 255).astype(np.uint8)
+    out = cv2.GaussianBlur(out, (5, 5) if hard == 'lowres' else (3, 3), 0)
     return out, dst.tolist()
 
 
@@ -122,7 +139,7 @@ def find_layer(folder, *keys):
     return None
 
 
-def main(folder, outdir, seed=1, style='green'):
+def main(folder, outdir, seed=1, style='green', hard=None):
     rng = np.random.default_rng(seed)
     out = Path(outdir); out.mkdir(parents=True, exist_ok=True)
     b = load_board(folder)
@@ -160,8 +177,8 @@ def main(folder, outdir, seed=1, style='green'):
         flat = compose(cu, mo, sk, holes, board, style, bodies if side == 'top' else None)
         if side == 'bottom':
             flat = cv2.flip(flat, 1)          # lật bo trái-phải để chụp mặt dưới
-        photo, dst = photo_effects(flat, rng)
-        cv2.imwrite(str(out / f'{side}.jpg'), photo, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        photo, dst = photo_effects(flat, rng, hard=hard)
+        cv2.imwrite(str(out / f'{side}.jpg'), photo, [cv2.IMWRITE_JPEG_QUALITY, 70 if hard == 'lowres' else 92])
         corners[side] = dst                   # TL, TR, BR, BL theo ảnh chụp
     # hộp linh kiện (người dùng sẽ khoanh trên giao diện) – lấy từ courtyard, toạ độ chuẩn hoá theo mặt top
     polys = courtyard_polygons(b['courtyards']['top']) + courtyard_polygons(b['courtyards']['bottom'])
@@ -192,4 +209,5 @@ def main(folder, outdir, seed=1, style='green'):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2], style=sys.argv[3] if len(sys.argv) > 3 else 'green')
+    main(sys.argv[1], sys.argv[2], style=sys.argv[3] if len(sys.argv) > 3 else 'green',
+         hard=sys.argv[4] if len(sys.argv) > 4 else None)

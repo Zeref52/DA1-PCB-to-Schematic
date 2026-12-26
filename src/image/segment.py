@@ -18,10 +18,10 @@ DEFAULT_PARAMS = {
     'pad_min_mm': 0.6,     # pad nhỏ nhất (mm) – nét in lụa mảnh hơn sẽ bị loại
     'hole_d_mm': (0.5, 3.5),
     'min_island_mm2': 0.3,
-    'min_contrast': 22,
-    'silk_mode': 'cut',
+    'min_contrast': 22,    # chênh lệch sáng tối thiểu giữa đồng và nền; thấp hơn = mặt này không có đường đồng
+    'silk_mode': 'cut',    # 'cut': chỗ in lụa coi là không có đồng; 'inpaint': lấp màu từ xung quanh
     'channel': 'auto',     # kênh tách đồng: 'auto' | 'L' | 'a' | 'b'
-    'body_dist': 28,       # khoảng cách màu (Lab) để coi là thân linh kiện, không phải đồng/nền    # 'cut': chỗ in lụa coi là không có đồng; 'inpaint': lấp màu từ xung quanh    # chênh lệch sáng tối thiểu giữa đồng và nền; thấp hơn = mặt này không có đường đồng
+    'body_dist': 28,       # khoảng cách màu (Lab) để coi là thân linh kiện, không phải đồng/nền
 }
 
 
@@ -58,6 +58,18 @@ def segment(img, params=None):
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     s, v = hsv[..., 1], hsv[..., 2]
 
+    # 0. Vệt chói (đèn/flash phản xạ): vùng gần trắng tinh, rộng hơn hẳn một pad. Không xử lý được thông tin
+    #    bị cháy sáng, nhưng phải khoanh lại để (a) không coi cả vùng là một pad khổng lồ nối nhiều chân,
+    #    (b) không làm lệch ngưỡng tách đồng của cả ảnh, (c) báo người dùng chụp lại.
+    sat = cv2.morphologyEx(((v >= 235) & (s <= 60)).astype(np.uint8), cv2.MORPH_CLOSE, _disk(0.5 * ppm))
+    glare = np.zeros_like(sat)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(sat, 8)
+    for i in range(1, n):        # to hơn pad lớn nhất và không mảnh như pad connector
+        if st[i, 4] > np.pi * (2.0 * ppm) ** 2 and min(st[i, 2], st[i, 3]) > 3.0 * ppm:
+            glare[lab == i] = 255
+    if glare.any():
+        glare = cv2.dilate(glare, _disk(1.5 * ppm))
+
     # 1. Lỗ khoan: vùng tối, gần tròn, đường kính trong khoảng cho phép
     dark = (v <= p['hole_v_max']).astype(np.uint8) * 255
     holes = []
@@ -79,6 +91,30 @@ def segment(img, params=None):
     white = ((s <= p['white_s_max']) & (v >= p['white_v_min'])).astype(np.uint8) * 255
     filled = cv2.bitwise_or(white, cv2.dilate(hole_mask, _disk(1)))
     pad = cv2.morphologyEx(filled, cv2.MORPH_OPEN, _disk(p['pad_min_mm'] * ppm / 2))
+    if glare.any():                     # khối "pad" chạm vệt chói mà chứa ≥ 2 lỗ hoặc quá to: là vệt chói
+        n, lab, st, _ = cv2.connectedComponentsWithStats(pad, 8)
+        for i in range(1, n):
+            m = lab == i
+            if (glare[m] > 0).any():
+                k = sum(m[int(h['y']), int(h['x'])] for h in holes)
+                if k >= 2 or st[i, 4] > np.pi * (2.5 * ppm) ** 2:
+                    pad[m] = 0
+    whiteish = ((s <= p['silk_s_max']) & (v >= p['silk_v_min'])).astype(np.uint8) * 255
+    # Ảnh nhỏ/mờ: vành pad quanh lỗ khoan chỉ còn vài pixel, bị phép mở (opening) xoá mất. Lỗ khoan vẫn
+    # tìm được, nên nếu vành quanh lỗ phần lớn sáng (kim loại) mà mặt nạ pad chưa có thì dựng lại pad tròn.
+    ring_w = 0.45 * ppm
+    for h in holes:
+        x, y, r = int(round(h['x'])), int(round(h['y'])), h['r']
+        R = int(np.ceil(r + ring_w))
+        y0, y1, x0, x1 = max(0, y - R), min(v.shape[0], y + R + 1), max(0, x - R), min(v.shape[1], x + R + 1)
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        dd = np.hypot(yy - h['y'], xx - h['x'])
+        ann = (dd >= r + 1) & (dd <= r + ring_w)
+        if ann.sum() < 8 or (pad[y0:y1, x0:x1][ann] > 0).mean() > 0.5:
+            continue
+        sv, vv = s[y0:y1, x0:x1][ann], v[y0:y1, x0:x1][ann]
+        if ((sv <= p['white_s_max'] + 25) & (vv >= p['white_v_min'] - 25)).mean() >= 0.6:
+            cv2.circle(pad, (x, y), int(round(r + ring_w)), 255, -1)
     pad = cv2.bitwise_and(pad, cv2.bitwise_not(hole_mask))
     whiteish = ((s <= p['silk_s_max']) & (v >= p['silk_v_min'])).astype(np.uint8) * 255
     silk = cv2.bitwise_and(whiteish, cv2.bitwise_not(cv2.dilate(pad, _disk(2))))
@@ -95,6 +131,7 @@ def segment(img, params=None):
     box_mask = np.zeros(dark.shape, bool)
     for x0, y0, x1, y1 in occl_boxes:
         box_mask[int(y0):int(y1), int(x0):int(x1)] = True
+    valid &= glare == 0
     fit = valid & ~box_mask if (valid & ~box_mask).sum() > 1000 else valid
     # điểm mốc chắc chắn là đồng: vành quanh lỗ khoan và pad lộ kim loại
     anchor = np.zeros(dark.shape, np.uint8)
@@ -133,6 +170,7 @@ def segment(img, params=None):
         high = best['high'] != p['invert']
         cu = (best['ch'] > thr) if high else (best['ch'] < thr)
         contrast, chan = best['diff'], best['name']
+    body_mask = np.zeros(dark.shape, bool)
     # 5. Thân linh kiện: trong hộp linh kiện, điểm có màu khác hẳn cả đồng lẫn nền thì không phải đồng
     if occl_boxes and best is not None:
         labf = lab3.astype(np.float32)
@@ -143,13 +181,17 @@ def segment(img, params=None):
             body = box_mask & (d > p['body_dist']) & (pad == 0)
             body = cv2.morphologyEx(body.astype(np.uint8), cv2.MORPH_OPEN, _disk(1)) > 0
             cu = cu & ~body
+            body_mask = body
     copper = (cu.astype(np.uint8) * 255)
     if p['silk_mode'] == 'cut':
         copper[cv2.dilate(silk, _disk(1)) > 0] = 0
+    if glare.any():                     # trong vệt chói không phân biệt được đồng/nền: thà cắt đứt (người dùng
+        copper[glare > 0] = 0           # tô lại bằng cọ hoặc chụp lại) còn hơn nối nhầm mọi đường mạch với nhau
     copper = cv2.morphologyEx(copper, cv2.MORPH_OPEN, _disk(1))
     # pad cũng là đồng; co pad 1 px vì viền pad trên ảnh bị nhoè, dễ chạm sang vùng đồng bên cạnh
     copper = cv2.bitwise_or(copper, cv2.erode(pad, _disk(1)))
-    return {'copper': copper, 'pad': pad, 'silk': silk, 'holes': holes, 'threshold': float(thr), 'contrast': contrast, 'channel': chan, 'clean': clean}
+    return {'copper': copper, 'pad': pad, 'silk': silk, 'holes': holes, 'threshold': float(thr), 'contrast': contrast, 'channel': chan, 'clean': clean, 'body': body_mask.astype(np.uint8) * 255,
+            'glare': glare, 'glare_pct': round(100.0 * float((glare > 0).mean()), 1)}
 
 
 def apply_edits(copper, edits):

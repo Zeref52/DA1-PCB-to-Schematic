@@ -36,8 +36,9 @@
 
 <section class="card">
   <h2>Bước 2. Bấm 4 góc bo trên mỗi ảnh</h2>
-  <p class="hint">Thứ tự <b>trên-trái → trên-phải → dưới-phải → dưới-trái</b> theo đúng ảnh. Kính lúp hiện khi rê chuột;
-    kéo một góc đã đặt để chỉnh lại.</p>
+  <p class="hint">Bấm <b>Tự tìm góc</b> để phần mềm gợi ý, rồi kiểm tra và kéo chỉnh nếu lệch. Hoặc tự bấm theo thứ tự
+    <b>trên-trái → trên-phải → dưới-phải → dưới-trái</b>. Kính lúp hiện khi rê chuột; kéo một góc đã đặt để chỉnh lại.</p>
+  <button id="btnAuto">Tự tìm góc</button> <span id="autoInfo" class="muted"></span>
   <div class="row two">
     <div><div class="cap">Top <button data-reset="top">Làm lại</button> <span id="nTop">0/4</span></div>
       <div class="wrap"><canvas id="cTop"></canvas><canvas class="loupe" id="lTop"></canvas></div></div>
@@ -63,13 +64,21 @@
     <button id="btnUndo">Hoàn tác nét cọ</button>
   </div>
   <div class="row toolbar">
+    <button id="btnSuggest" title="Tự gom các chân theo quy luật footprint (hàng chân, IC 2 hàng, linh kiện 2 chân...) thành hộp gợi ý nét đứt">✦ Gợi ý linh kiện</button>
+    <button id="btnClearSug" title="Xoá các hộp gợi ý chưa đặt tên">Xoá gợi ý chưa nhận</button>
+    <span id="sugInfo" class="muted">Hộp gợi ý có viền cam nét đứt và tên tạm (R?1, C?2, U?1, J?1). Bấm đúp vào hộp hoặc sửa ô Tên trong bảng để đặt tên thật; hộp sai thì chọn rồi Delete.</span>
+  </div>
+  <div class="row toolbar">
     <label>Ngưỡng đồng <input type="range" id="pOff" min="-40" max="40" value="0" /> <span id="pOffV">0</span></label>
     <label>Kênh màu <select id="pChan"><option value="auto">tự động</option><option value="L">độ sáng (bo phủ mặt nạ)</option>
       <option value="a">đỏ ↔ xanh (bo đồng trần)</option><option value="b">vàng ↔ lam</option></select></label>
     <label><input type="checkbox" id="pInv" /> Đảo đồng/nền</label>
     <label>In lụa <select id="pSilk"><option value="cut">coi là không có đồng</option><option value="inpaint">lấp màu xung quanh</option></select></label>
+    <label title="Dùng vị trí lỗ khoan để chỉnh cho ảnh mặt dưới trùng khít mặt trên (bù sai lệch khi chọn 4 góc)">
+      <input type="checkbox" id="pAlign" checked /> Căn mặt dưới theo lỗ khoan</label>
     <span id="segInfo" class="muted"></span>
   </div>
+  <p id="glareWarn" class="warn"></p>
   <p class="hint" id="toolHint">Kéo chuột để khoanh một linh kiện rồi nhập tên (R1, U2…). Bấm vào hộp để chọn, Delete để xoá.</p>
   <div class="draw"><canvas id="cFlat"></canvas></div>
   <table id="tComp"><thead><tr><th>Tên</th><th>Giá trị</th><th>Chân 1</th><th>Vùng (0..1)</th><th></th></tr></thead><tbody></tbody></table>
@@ -89,7 +98,7 @@
   </div>
   <div class="row toolbar">
     <button id="dlJson">Tải JSON</button><button id="dlCsv">Tải netlist CSV</button>
-    <button id="dlSvg">Tải schematic SVG</button><button id="dlOv">Tải ảnh chú thích</button>
+    <button id="dlNet">Tải netlist KiCad (.net)</button><button id="dlSvg">Tải schematic SVG</button><button id="dlOv">Tải ảnh chú thích</button>
   </div>
   <div class="row two">
     <div><div class="board"><img id="ovImg" /><svg id="ovSvg"></svg></div><div id="info" class="info muted">Bấm vào một đảo đồng hoặc một chân để xem chi tiết.</div></div>

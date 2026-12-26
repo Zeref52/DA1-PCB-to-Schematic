@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 from collections import Counter, defaultdict
 
+from .align import rectify_pair
 from .segment import DEFAULT_PARAMS, rectify, output_size, segment, apply_edits, islands as label_islands
 
 
@@ -69,7 +70,7 @@ def _pads(pad_mask, ppm):
 
 
 # ----------------------------------------------------------------------------- đánh số chân
-def number_pins(pads, ppm, force_p1=None):
+def number_pins(pads, ppm, force_p1=None, info=None):
     """Đánh số chân trong một linh kiện. Chân 1 = pad 'vuông' nhất (quy ước footprint);
     nếu không có pad vuông rõ ràng thì lấy pad gần góc trên-trái nhất.
     Thứ tự: 2 chân → chân còn lại; 1 hàng → dọc theo hàng; 2 hàng (DIP) → hình chữ U;
@@ -79,12 +80,16 @@ def number_pins(pads, ppm, force_p1=None):
         return []
     rects = [p['rect'] for p in pads]
     order_r = sorted(range(n), key=lambda i: -rects[i])
+    guessed = False                                             # chân 1 chỉ là đoán (không có dấu hiệu)
     if force_p1 is not None:
         p1 = force_p1
     elif rects[order_r[0]] > 0.88 and (n == 1 or rects[order_r[1]] < rects[order_r[0]] - 0.06):
         p1 = order_r[0]
     else:
         p1 = min(range(n), key=lambda i: pads[i]['x'] + pads[i]['y'])
+        guessed = True
+    if info is not None:
+        info['guessed'] = guessed
     if n <= 2:
         return [p1] + [i for i in range(n) if i != p1]
     P = np.array([[p['x'], p['y']] for p in pads])
@@ -94,19 +99,31 @@ def number_pins(pads, ppm, force_p1=None):
     if np.ptp(b) < 0.6 * ppm:                                   # một hàng
         idx = sorted(range(n), key=lambda i: a[i])
         return idx if idx[0] == p1 or abs(a[p1] - a[idx[0]]) < abs(a[p1] - a[idx[-1]]) else idx[::-1]
-    gap_order = np.sort(b)
-    gaps = np.diff(gap_order)
-    k = int(np.argmax(gaps))
-    cut = (gap_order[k] + gap_order[k + 1]) / 2
-    rowA = [i for i in range(n) if (b[i] < cut) == (b[p1] < cut)]
-    rowB = [i for i in range(n) if i not in rowA]
-    straight = all(len(r) >= 2 and np.ptp(b[r]) < 0.5 * ppm for r in (rowA, rowB))
-    if gaps[k] > 1.0 * ppm and straight:                       # hai hàng thẳng (DIP, header 2 hàng)
-        sgn = 1 if a[p1] <= np.median(a[rowA]) else -1
-        rowA.sort(key=lambda i: sgn * a[i])
-        rowB.sort(key=lambda i: -sgn * a[i])
-        return rowA + rowB
+    # hai hàng thẳng (DIP, header 2 hàng). Thử cả hai trục chính: DIP-8 có hộp chân gần vuông
+    # (7,62 x 7,62 mm) nên trục chính của SVD không chắc là trục dọc theo hàng.
+    for a, b in ((C @ vt[0], C @ vt[1]), (C @ vt[1], C @ vt[0])):
+        gap_order = np.sort(b)
+        gaps = np.diff(gap_order)
+        k = int(np.argmax(gaps))
+        cut = (gap_order[k] + gap_order[k + 1]) / 2
+        rowA = [i for i in range(n) if (b[i] < cut) == (b[p1] < cut)]
+        rowB = [i for i in range(n) if i not in rowA]
+        straight = all(len(r) >= 2 and np.ptp(b[r]) < 0.5 * ppm for r in (rowA, rowB))
+        if gaps[k] > 1.0 * ppm and straight:
+            sgn = 1 if a[p1] <= np.median(a[rowA]) else -1
+            rowA.sort(key=lambda i: sgn * a[i])
+            rowB.sort(key=lambda i: -sgn * a[i])
+            return rowA + rowB
     ang = np.arctan2(C[:, 1], C[:, 0])                         # quanh tâm
+    if guessed:
+        # đế tròn không có pad vuông (đế đèn noval/miniature, IC vỏ tròn): các chân cách đều và chừa một
+        # khoảng trống ở chỗ giữa chân cuối và chân 1 → chân 1 là chân ngay sau khoảng trống lớn nhất
+        # theo chiều đánh số (ngược chiều kim đồng hồ trên màn hình)
+        o = sorted(range(n), key=lambda i: -ang[i])            # thứ tự theo chiều đánh số
+        gaps = [(ang[o[j]] - ang[o[(j + 1) % n]]) % (2 * np.pi) for j in range(n)]
+        g = int(np.argmax(gaps))
+        if gaps[g] > 1.5 * np.median(gaps):
+            p1 = o[(g + 1) % n]
     rel = (ang[p1] - ang) % (2 * np.pi)                        # giảm góc = ngược chiều kim đồng hồ trên màn hình
     return sorted(range(n), key=lambda i: rel[i])
 
@@ -134,12 +151,8 @@ def analyze(top_img, bottom_img, corners, components, board_mm=None, params=None
                       'box': [min(x0, x1) * W, min(y0, y1) * H, max(x0, x1) * W, max(y0, y1) * H]})
     p['_boxes'] = [c['box'] for c in comps]
     sides = {}
-    for side, img in (('top', top_img), ('bottom', bottom_img)):
-        if img is None or not corners.get(side):
-            continue
-        flat = rectify(img, corners[side], (W, H))
-        if side == 'bottom':
-            flat = cv2.flip(flat, 1)
+    flats, align_info = rectify_pair(top_img, bottom_img, corners, (W, H), p)
+    for side, flat in flats.items():
         seg = segment(flat, p)
         if edits and edits.get(side):
             seg['copper'] = apply_edits(seg['copper'], edits[side])
@@ -252,7 +265,10 @@ def analyze(top_img, bottom_img, corners, components, board_mm=None, params=None
                 px, py = c['pin1'][0] * W, c['pin1'][1] * H
                 force = min(range(len(lst)), key=lambda i: np.hypot(lst[i]['x'] - px, lst[i]['y'] - py))
                 lst[force]['pin1_marked'] = True
-            seq = [lst[i] for i in number_pins(lst, ppm, force)]
+            info = {}
+            seq = [lst[i] for i in number_pins(lst, ppm, force, info)]
+            if not info.get('guessed') and seq:
+                seq[0]['pin1_marked'] = True       # chân 1 có dấu hiệu (pad vuông hoặc người dùng chọn)
         for k, q in enumerate(seq, 1):
             q['number'], q['name'] = k, f'{ref}.{k}'
 
@@ -338,6 +354,7 @@ def analyze(top_img, bottom_img, corners, components, board_mm=None, params=None
 
     return {
         'board': {'width_px': W, 'height_px': H, 'px_per_mm': ppm, 'board_mm': board_mm},
+        'align': align_info,
         'components': [{'ref': c['ref'], 'value': c['value'], 'box': c['box'],
                         'pins': [q['name'] for q in sorted(by_comp.get(c['ref'], []), key=lambda q: q['number'])]}
                        for c in comps],

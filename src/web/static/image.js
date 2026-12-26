@@ -26,7 +26,7 @@ $('fBot').onchange = (e) => loadPhoto('bottom', e.target.files[0]);
 $('cBotCam').onchange = (e) => loadPhoto('bottom', e.target.files[0]);
 
 const boardMM = () => { const w = +$('bw').value, h = +$('bh').value; return w > 0 && h > 0 ? [w, h] : null; };
-const params = () => ({ copper_offset: +$('pOff').value, invert: $('pInv').checked, silk_mode: $('pSilk').value, channel: $('pChan').value });
+const params = () => ({ copper_offset: +$('pOff').value, invert: $('pInv').checked, silk_mode: $('pSilk').value, channel: $('pChan').value, align: $('pAlign').checked });
 const meta = () => ({ corners: state.corners, board_mm: boardMM(), components: state.components, params: params(), edits: state.edits });
 
 $('btnSaveMeta').onclick = () => download('meta.json', JSON.stringify(meta(), null, 1), 'application/json');
@@ -41,6 +41,7 @@ $('fMeta').onchange = async (e) => {
   $('pInv').checked = !!p.invert;
   if (p.silk_mode) $('pSilk').value = p.silk_mode;
   if (p.channel) $('pChan').value = p.channel;
+  if ('align' in p) $('pAlign').checked = p.align;
   SIDES.forEach(drawCorners); renderCompTable(); drawFlat();
 };
 
@@ -94,6 +95,23 @@ for (const side of SIDES) {
   c.onmouseup = () => (cornerDrag = null);
   c.onmouseleave = () => { lp[side].style.display = 'none'; cornerDrag = null; };
 }
+$('btnAuto').onclick = async () => {
+  const fd = new FormData();
+  for (const side of SIDES) if (state.files[side]) fd.append(side, state.files[side]);
+  if (![...fd.keys()].length) { $('autoInfo').textContent = 'Hãy chọn ảnh ở Bước 1 trước.'; return; }
+  $('autoInfo').textContent = 'Đang tìm góc...';
+  try {
+    const res = await fetch('/api/find-corners', { method: 'POST', body: fd });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || res.statusText);
+    const msg = [];
+    for (const side of SIDES) if (j[side]) {
+      state.corners[side] = j[side].corners; drawCorners(side);
+      msg.push(`${side}: ${j[side].score >= 0.9 ? 'khớp tốt' : 'cần kiểm tra kỹ'} (${Math.round(j[side].score * 100)}%)`);
+    }
+    $('autoInfo').textContent = msg.join(' · ') + ' – kéo góc để chỉnh nếu lệch.';
+  } catch (err) { $('autoInfo').textContent = err.message; }
+};
 document.querySelectorAll('[data-reset]').forEach((b) => (b.onclick = () => { state.corners[b.dataset.reset] = []; drawCorners(b.dataset.reset); }));
 
 // ======================================================================= gọi API
@@ -123,8 +141,15 @@ async function rectify() {
     await Promise.all(['top', 'bottom', 'top_mask', 'bottom_mask'].filter((k) => f[k]).map((k) => loadImg((imgs[k] = new Image()), f[k])));
     state.flat = f; state.flatImg = imgs;
     if (!imgs[state.view]) state.view = imgs.top ? 'top' : 'bottom';
+    const al = f.align || {};
+    const glare = SIDES.filter((s) => f[s + '_info'] && f[s + '_info'].glare_pct > 0)
+      .map((s) => `${s} ${f[s + '_info'].glare_pct}%`);
     $('segInfo').textContent = SIDES.filter((s) => f[s + '_info']).map((s) =>
-      `${s}: kênh ${f[s + '_info'].channel || 'không có đường đồng'}, tương phản ${f[s + '_info'].contrast}`).join(' · ');
+      `${s}: kênh ${f[s + '_info'].channel || 'không có đường đồng'}, tương phản ${f[s + '_info'].contrast}`).join(' · ') +
+      (al.applied ? ` · đã căn mặt dưới theo ${al.inliers} lỗ khoan (dời ${al.shift_mm} mm, sai số còn ${al.rms_mm} mm)`
+                  : al.reason ? ` · căn hai mặt: ${al.reason}` : '');
+    $('glareWarn').textContent = glare.length ? `⚠ Ảnh có vệt chói (${glare.join(', ')} diện tích bo): đồng trong vùng chói bị bỏ qua. ` +
+      'Nên chụp lại với ánh sáng tản (không bật flash, nghiêng đèn), hoặc tô đồng bằng cọ ở vùng đó.' : '';
     $('status').textContent = '';
     drawFlat();
   } catch (err) { $('status').textContent = err.message; }
@@ -132,7 +157,7 @@ async function rectify() {
 $('btnRectify').onclick = rectify;
 let tmr = null;
 const refreshSoon = () => { clearTimeout(tmr); if (state.flat) tmr = setTimeout(rectify, 450); };
-['pOff', 'pInv', 'pSilk', 'pChan'].forEach((id) => ($(id).oninput = () => { $('pOffV').textContent = $('pOff').value; refreshSoon(); }));
+['pOff', 'pInv', 'pSilk', 'pChan', 'pAlign'].forEach((id) => ($(id).oninput = () => { $('pOffV').textContent = $('pOff').value; refreshSoon(); }));
 $('showMask').onchange = drawFlat;
 function setView(v) { state.view = v; $('vTop').classList.toggle('active', v === 'top'); $('vBot').classList.toggle('active', v === 'bottom'); drawFlat(); }
 $('vTop').onclick = () => setView('top');
@@ -195,8 +220,10 @@ function drawFlat(tmpBox) {
   g.font = `bold ${fs}px Arial`;
   state.components.forEach((c, i) => {
     const [x0, y0, x1, y1] = boxPx(c.box);
-    g.lineWidth = i === state.sel ? 3 : 2; g.strokeStyle = i === state.sel ? '#ffeb3b' : '#00e5ff';
+    g.lineWidth = i === state.sel ? 3 : 2; g.strokeStyle = i === state.sel ? '#ffeb3b' : c.suggested ? '#ff9800' : '#00e5ff';
+    if (c.suggested) g.setLineDash([7, 5]);
     g.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    g.setLineDash([]);
     g.fillStyle = g.strokeStyle; g.fillText(c.ref, x0 + 2, y0 - 4);
     if (i === state.sel) [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].forEach(([x, y]) => g.fillRect(x - 4, y - 4, 8, 8));
     if (c.pin1) {
@@ -269,18 +296,49 @@ document.addEventListener('keydown', (e) => {
 function renderCompTable() {
   const tb = $('tComp').querySelector('tbody');
   tb.innerHTML = state.components.map((c, i) => `<tr class="${i === state.sel ? 'sel' : ''}">
-      <td contenteditable data-i="${i}" data-k="ref">${c.ref}</td><td contenteditable data-i="${i}" data-k="value">${c.value || ''}</td>
+      <td contenteditable data-i="${i}" data-k="ref" class="${c.suggested ? 'sug' : ''}" title="${c.suggested ? 'Hộp gợi ý – sửa tên để nhận' : ''}">${c.ref}</td><td contenteditable data-i="${i}" data-k="value">${c.value || ''}</td>
       <td>${c.pin1 ? 'đã chọn' : '<span class="muted">tự động</span>'}</td>
       <td>${c.box.map((v) => v.toFixed(3)).join(', ')}</td><td><button data-del="${i}">Xoá</button></td></tr>`).join('');
-  tb.querySelectorAll('[contenteditable]').forEach((td) => (td.onblur = () => { state.components[+td.dataset.i][td.dataset.k] = td.textContent.trim(); drawFlat(); }));
+  tb.querySelectorAll('[contenteditable]').forEach((td) => (td.onblur = () => { const c = state.components[+td.dataset.i], v = td.textContent.trim();
+    if (c[td.dataset.k] !== v) { c[td.dataset.k] = v; if (td.dataset.k === 'ref') delete c.suggested; }
+    renderCompTable(); drawFlat(); }));
   tb.querySelectorAll('[data-del]').forEach((b) => (b.onclick = () => { state.components.splice(+b.dataset.del, 1); state.sel = -1; renderCompTable(); drawFlat(); }));
 }
+
+cf.ondblclick = (e) => {   // đặt tên cho hộp (nhất là hộp gợi ý)
+  if (!state.flat || state.tool !== 'box') return;
+  const [x, y] = flatXY(e), i = hitBox(x, y);
+  if (i < 0) return;
+  const c = state.components[i];
+  const ref = prompt('Tên linh kiện:', c.suggested ? c.ref.replace('?', '') : c.ref);
+  if (ref && ref.trim()) {
+    c.ref = ref.trim(); delete c.suggested;
+    const value = prompt('Giá trị (không bắt buộc):', c.value || '');
+    if (value !== null) c.value = value;
+  }
+  state.sel = i; renderCompTable(); drawFlat();
+};
+$('btnSuggest').onclick = async () => {
+  if (!state.flat) { $('status').textContent = 'Hãy nắn thẳng ảnh trước (Bước 2).'; return; }
+  $('status').textContent = 'Đang tìm linh kiện...';
+  try {
+    state.components = state.components.filter((c) => !c.suggested);   // gợi ý lại từ đầu, giữ hộp đã nhận
+    const j = await post('/api/suggest-components');
+    state.components.push(...j.suggestions.map((c) => ({ ...c, suggested: true })));
+    state.sel = -1; renderCompTable(); drawFlat();
+    $('status').textContent = j.suggestions.length ? `Có ${j.suggestions.length} hộp gợi ý – kiểm tra, đặt tên, xoá hộp sai.`
+                                                   : 'Không tìm thêm được linh kiện nào.';
+  } catch (err) { $('status').textContent = err.message; }
+};
+$('btnClearSug').onclick = () => { state.components = state.components.filter((c) => !c.suggested); state.sel = -1; renderCompTable(); drawFlat(); };
 
 // ======================================================================= Bước 4: phân tích, hiển thị
 $('btnAnalyze').onclick = async () => {
   if (!state.components.length &&
       !confirm('Chưa khoanh linh kiện nào (Bước 3) hoặc chưa mở meta.json.\n' +
                'Nếu phân tích ngay, mọi chân sẽ bị coi là điểm đo (TP) và schematic sẽ trống.\nVẫn phân tích?')) return;
+  const nSug = state.components.filter((c) => c.suggested).length;
+  if (nSug && !confirm(`Còn ${nSug} hộp gợi ý chưa đặt tên (R?1, C?2…).\nVẫn phân tích với tên tạm?`)) return;
   $('status').textContent = 'Đang phân tích...';
   try {
     const r = await post('/api/analyze-images');
@@ -380,7 +438,7 @@ function download(name, data, type) {
   a.download = name; a.click();
 }
 $('dlJson').onclick = () => {
-  const { images, overlays, schematic_wired_svg, ...rest } = state.result;
+  const { images, overlays, schematic_wired_svg, kicad_netlist, ...rest } = state.result;
   download('ket_qua.json', JSON.stringify(rest, null, 1), 'application/json');
 };
 $('dlCsv').onclick = () => {
@@ -388,6 +446,7 @@ $('dlCsv').onclick = () => {
   for (const p of state.result.pins) lines.push([p.net, p.name, p.ref || '', p.number, Object.values(p.islands).join(' ')].join(','));
   download('netlist.csv', lines.join('\n'), 'text/csv');
 };
+$('dlNet').onclick = () => download('netlist.net', state.result.kicad_netlist, 'text/plain');
 $('dlSvg').onclick = () => download('schematic.svg', state.result.schematic_wired_svg, 'image/svg+xml');
 $('dlOv').onclick = async () => {
   const b = await (await fetch('data:image/jpeg;base64,' + state.result.overlays[state.rside])).blob();

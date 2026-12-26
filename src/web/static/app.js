@@ -142,6 +142,10 @@ $('btnJson').onclick = () => {
   download('netlist.json', JSON.stringify(out, null, 2), 'application/json');
 };
 
+$('btnKicad').onclick = () => {
+  if (!result || !result.kicad_netlist) return;
+  download('netlist.net', result.kicad_netlist, 'text/plain');
+};
 $('btnCsv').onclick = () => {
   if (!result) return;
   const lines = ['net,pad'];

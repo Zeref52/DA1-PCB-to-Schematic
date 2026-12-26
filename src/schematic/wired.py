@@ -19,6 +19,30 @@ PALETTE = ['#c0392b', '#2471a3', '#1e8449', '#b9770e', '#7d3c98', '#117a65', '#a
            '#d35400', '#1f618d', '#239b56', '#af601a', '#6c3483', '#148f77', '#922b21', '#283747']
 
 
+def _kind(ref, value='', footprint=''):
+    """Loại ký hiệu theo tiền tố tên linh kiện (quy ước IEC/KiCad) và giá trị/footprint."""
+    import re
+    r = ref.upper()
+    v, f = str(value or '').upper().replace('µ', 'U'), str(footprint or '').upper()
+    pre = re.match(r'[A-Z]+', r)
+    pre = pre.group(0) if pre else ''
+    if pre in ('R', 'RV', 'VR'):
+        return 'R'
+    if pre == 'C':
+        m = re.match(r'([0-9.,]+)\s*U', v)
+        big = m and float(m.group(1).replace(',', '.') or 0) >= 10
+        return 'CP' if f.startswith('CP') or 'ELEC' in f or big else 'C'
+    if pre in ('LED',) or 'LED' in v:
+        return 'LED'
+    if pre == 'D':
+        return 'D'
+    if pre in ('L', 'FB'):
+        return 'L'
+    if pre in ('J', 'P', 'CN', 'CON', 'X', 'K'):
+        return 'CONN'
+    return 'IC'
+
+
 def _symbol(ref, pins):
     """Kích thước hộp và toạ độ tương đối của đầu chân (điểm nối dây) cho mỗi chân."""
     n = len(pins)
@@ -40,7 +64,109 @@ def _symbol(ref, pins):
     return w, h, pts
 
 
-def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40):
+def _body(kind, ox, oy, w, h, n):
+    """Vẽ thân ký hiệu. Linh kiện 2 chân: chân 1 ở trái, chân 2 ở phải (trục giữa y = oy + h/2)."""
+    cy = oy + h / 2
+    L, R = ox, ox + w
+    st = 'stroke="#222" stroke-width="1.5" fill="none"'
+    if n <= 2 and kind == 'R':                                         # điện trở: đường zigzag
+        a, b = L + 10, R - 10
+        pts = [(L, cy), (a, cy)]
+        for i in range(6):
+            pts.append((a + (b - a) * (i + 0.5) / 6, cy + (-6 if i % 2 == 0 else 6)))
+        pts += [(b, cy), (R, cy)]
+        return f'<polyline points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in pts)}" {st}/>'
+    if n <= 2 and kind in ('C', 'CP'):                                 # tụ: hai bản cực
+        m = (L + R) / 2
+        out = [f'<line x1="{L}" y1="{cy}" x2="{m - 4}" y2="{cy}" {st}/>', f'<line x1="{m + 4}" y1="{cy}" x2="{R}" y2="{cy}" {st}/>',
+               f'<line x1="{m - 4}" y1="{cy - 10}" x2="{m - 4}" y2="{cy + 10}" {st}/>']
+        if kind == 'CP':                                               # tụ phân cực: bản cong + dấu "+" ở chân 1
+            out.append(f'<path d="M{m + 7} {cy - 10} Q{m + 2} {cy} {m + 7} {cy + 10}" {st}/>')
+            out.append(f'<text x="{m - 12}" y="{cy - 6}" font-size="10" fill="#222">+</text>')
+        else:
+            out.append(f'<line x1="{m + 4}" y1="{cy - 10}" x2="{m + 4}" y2="{cy + 10}" {st}/>')
+        return ''.join(out)
+    if n <= 2 and kind in ('D', 'LED'):                                # diode: chân 1 = K (vạch), chân 2 = A
+        m = (L + R) / 2
+        out = [f'<line x1="{L}" y1="{cy}" x2="{m - 7}" y2="{cy}" {st}/>', f'<line x1="{m + 7}" y1="{cy}" x2="{R}" y2="{cy}" {st}/>',
+               f'<polygon points="{m + 7},{cy - 8} {m + 7},{cy + 8} {m - 7},{cy}" fill="#fffef5" stroke="#222" stroke-width="1.5"/>',
+               f'<line x1="{m - 7}" y1="{cy - 8}" x2="{m - 7}" y2="{cy + 8}" {st}/>']
+        if kind == 'LED':
+            for dx in (0, 6):
+                out.append(f'<path d="M{m + dx - 2} {cy - 10} l6 -7 m-3 0 l3 0 l0 3" {st}/>')
+        return ''.join(out)
+    if n <= 2 and kind == 'L':                                         # cuộn cảm: các vòng cung
+        a, b = L + 8, R - 8
+        d = f'M{L} {cy} L{a} {cy} ' + ' '.join(f'A{(b - a) / 8:.1f} {(b - a) / 8:.1f} 0 0 1 {a + (b - a) * (i + 1) / 4:.1f} {cy}' for i in range(4))
+        return f'<path d="{d} L{R} {cy}" {st}/>'
+    fill = '#eaf3fb' if kind == 'CONN' else '#fffef5'
+    out = f'<rect x="{ox:.1f}" y="{oy:.1f}" width="{w}" height="{h}" fill="{fill}" stroke="#333" stroke-width="1.4"/>'
+    if kind == 'IC' and n > 2:                                         # IC: khuyết đánh dấu chân 1
+        out += f'<path d="M{ox + w / 2 - 6:.1f} {oy:.1f} A6 6 0 0 0 {ox + w / 2 + 6:.1f} {oy:.1f}" stroke="#333" stroke-width="1.2" fill="none"/>'
+    return out
+
+
+def _place(comps, syms, nets, ncol, big_net, iters=4000, seed=0):
+    """Đặt linh kiện vào lưới ô. Khởi đầu theo vị trí trên bo (hàng theo y, cột theo x), sau đó
+    hoán đổi từng cặp ô (kể cả ô trống) và giữ lại phép hoán đổi nào làm giảm tổng chiều dài dây
+    ước lượng (HPWL: nửa chu vi hình chữ nhật bao các chân của mỗi net). Net quá nhiều chân
+    (GND/VCC) không tính vì nối khắp nơi. Kết quả: linh kiện nối nhiều với nhau nằm gần nhau."""
+    import random
+    n = len(comps)
+    nrow = math.ceil(n / ncol)
+    slots = [None] * (nrow * ncol)
+    order = sorted(comps, key=lambda c: c['y'])
+    rows0 = [sorted(order[i:i + ncol], key=lambda c: c['x']) for i in range(0, n, ncol)]
+    for ri, r in enumerate(rows0):
+        for ci, c in enumerate(r):
+            slots[ri * ncol + ci] = c['ref']
+    CW = max(s[0] for s in syms.values()) + 2 * STUB + 64
+    RH = max(s[1] for s in syms.values()) + 86
+    pin_of = {}
+    for c in comps:
+        for p, (dx, dy, sd) in syms[c['ref']][2].items():
+            pin_of[p] = (c['ref'], dx + CW / 2 - syms[c['ref']][0] / 2, dy)
+    use = [[p for p in nt['pins'] if p in pin_of] for nt in nets]
+    use = [ps for ps in use if 2 <= len(ps) <= big_net]
+
+    def cost(where):
+        tot = 0.0
+        for ps in use:
+            xs, ys = [], []
+            for p in ps:
+                ref, dx, dy = pin_of[p]
+                k = where[ref]
+                xs.append((k % ncol) * CW + dx)
+                ys.append((k // ncol) * RH + dy)
+            tot += max(xs) - min(xs) + max(ys) - min(ys)
+        return tot
+
+    where = {ref: k for k, ref in enumerate(slots) if ref}
+    best = cost(where)
+    rng = random.Random(seed)
+    m = len(slots)
+    for _ in range(iters if m > 1 else 0):
+        i, j = rng.randrange(m), rng.randrange(m)
+        if i == j or (slots[i] is None and slots[j] is None):
+            continue
+        slots[i], slots[j] = slots[j], slots[i]
+        for k in (i, j):
+            if slots[k]:
+                where[slots[k]] = k
+        c = cost(where)
+        if c < best:
+            best = c
+        else:
+            slots[i], slots[j] = slots[j], slots[i]
+            for k in (i, j):
+                if slots[k]:
+                    where[slots[k]] = k
+    by = {c['ref']: c for c in comps}
+    rows = [[by[r] if r else None for r in slots[ri * ncol:(ri + 1) * ncol]] for ri in range(nrow)]
+    return [r for r in rows if any(r)], best
+
+
+def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40, optimize=True):
     """components: [{'ref','value','x','y','pins':[tên chân theo thứ tự số]}]
     nets: [{'name','pins':[...]}].
 
@@ -57,27 +183,24 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40):
     if not comps:
         return '<svg xmlns="http://www.w3.org/2000/svg" width="260" height="40"><text x="10" y="25">Không có linh kiện</text></svg>'
     ncol = max(1, math.ceil(math.sqrt(len(comps) * 1.4)))
-    comps.sort(key=lambda c: c['y'])
-    rows = [comps[i:i + ncol] for i in range(0, len(comps), ncol)]
-    for r in rows:
-        r.sort(key=lambda c: c['x'])
-    nrow = len(rows)
     syms = {c['ref']: _symbol(c['ref'], c['pins']) for c in comps}
+    rows, _ = _place(comps, syms, nets, ncol, big_net) if optimize else _place(comps, syms, nets, ncol, big_net, iters=0)
+    nrow = len(rows)
     cell_w = max(s[0] for s in syms.values()) + 2 * STUB + 24
-    row_h = [max(syms[c['ref']][1] for c in r) + 46 for r in rows]
+    row_h = [max(syms[c['ref']][1] for c in r if c) + 46 for r in rows]
 
-    # --- vị trí tương đối của chân trong ô: (hàng, cột, dx, dy, bên) ---
     pin_rel = {}
     for ri, r in enumerate(rows):
         for ci, c in enumerate(r):
+            if c is None:
+                continue
             w, h, pts = syms[c['ref']]
             ox, oy = (cell_w - w) / 2, 22
             for p, (dx, dy, sd) in pts.items():
                 pin_rel[p] = (ri, ci, ox + dx, oy + dy, sd, ox, w)
 
-    # --- cây khung nhỏ nhất của từng net (theo vị trí lưới ước lượng) ---
     est = {p: (v[1] * (cell_w + min_gap) + v[2], sum(row_h[:v[0]]) + v[0] * min_gap + v[3]) for p, v in pin_rel.items()}
-    edges = []                                   # (k, tên net, chân a, chân b)
+    edges = []
     for k, n in enumerate(nets):
         pins = [p for p in n['pins'] if p in pin_rel]
         if len(pins) < 2:
@@ -89,23 +212,22 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40):
         for a, b in nx.minimum_spanning_edges(G, data=False):
             edges.append((k, n['name'], a, b))
 
-    def vbound(p):                               # chỉ số kênh dọc cạnh chân (0..ncol)
+    def vbound(p):
         ri, ci, *_, sd, _o, _w = pin_rel[p]
         return ci if sd == 'L' else ci + 1
 
-    def hbound(ra, rb):                          # chỉ số kênh ngang (0..nrow)
+    def hbound(ra, rb):
         if ra == rb:
             return ra + 1
         return ra + 1 if rb > ra else ra
 
-    # --- cấp làn: mỗi kênh, mỗi net một làn ---
     vuse, huse = defaultdict(dict), defaultdict(dict)
     for k, name, a, b in edges:
         for p in (a, b):
             side = 'from_left' if pin_rel[p][4] == 'R' else 'from_right'
-            d = vuse[vbound(p)].setdefault(k, set())
-            d.add(side)
-        huse[hbound(pin_rel[a][0], pin_rel[b][0])].setdefault(k, set())
+            vuse[vbound(p)].setdefault(k, set()).add(side)
+        if vbound(a) != vbound(b):
+            huse[hbound(pin_rel[a][0], pin_rel[b][0])].setdefault(k, set())
     vlane, hlane = {}, {}
     for bnd, used in vuse.items():
         order = sorted(used, key=lambda k: (0 if used[k] == {'from_left'} else 2 if used[k] == {'from_right'} else 1, k))
@@ -116,19 +238,21 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40):
             hlane[(bnd, k)] = i
     vw = [max(min_gap, (len(vuse.get(b, {})) + 1) * lane_gap) for b in range(ncol + 1)]
     hw = [max(min_gap, (len(huse.get(b, {})) + 1) * lane_gap) for b in range(nrow + 1)]
-    col_x = [sum(vw[:c + 1]) + c * cell_w for c in range(ncol)]          # mép trái ô cột c
-    row_y = [sum(hw[:r + 1]) + sum(row_h[:r]) for r in range(nrow)]       # mép trên ô hàng r
-    vstart = [sum(vw[:b]) + b * cell_w for b in range(ncol + 1)]          # mép trái kênh dọc b
-    hstart = [sum(hw[:b]) + sum(row_h[:b]) for b in range(nrow + 1)]      # mép trên kênh ngang b
+    col_x = [sum(vw[:c + 1]) + c * cell_w for c in range(ncol)]
+    row_y = [sum(hw[:r + 1]) + sum(row_h[:r]) for r in range(nrow)]
+    vstart = [sum(vw[:b]) + b * cell_w for b in range(ncol + 1)]
+    hstart = [sum(hw[:b]) + sum(row_h[:b]) for b in range(nrow + 1)]
     Wt, Ht = vstart[-1] + vw[-1], hstart[-1] + hw[-1]
 
-    # --- vẽ ký hiệu ---
     out, pin_pos = [], {}
     for ri, r in enumerate(rows):
         for ci, c in enumerate(r):
+            if c is None:
+                continue
             w, h, pts = syms[c['ref']]
             ox, oy = col_x[ci] + (cell_w - w) / 2, row_y[ri] + 22
-            out.append(f'<rect x="{ox:.1f}" y="{oy:.1f}" width="{w}" height="{h}" fill="#fffef5" stroke="#333" stroke-width="1.4"/>')
+            kind = _kind(c['ref'], c.get('value', ''), c.get('footprint', ''))
+            out.append(f'<g data-ref="{escape(c["ref"])}" data-kind="{kind}">' + _body(kind, ox, oy, w, h, len(c['pins'])) + '</g>')
             out.append(f'<text x="{ox + w / 2:.1f}" y="{oy - 6:.1f}" text-anchor="middle" font-size="12" font-weight="bold">{escape(c["ref"])}</text>')
             if c.get('value'):
                 out.append(f'<text x="{ox + w / 2:.1f}" y="{oy + h + 13:.1f}" text-anchor="middle" font-size="10" fill="#555">{escape(str(c["value"]))}</text>')
@@ -136,11 +260,13 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40):
                 x0 = ox + (0 if sd == 'L' else w)
                 x1, y1 = ox + dx, oy + dy
                 out.append(f'<line x1="{x0:.1f}" y1="{y1:.1f}" x2="{x1:.1f}" y2="{y1:.1f}" stroke="#333"/>')
-                tx = x0 + (4 if sd == 'L' else -4)
-                out.append(f'<text x="{tx:.1f}" y="{y1 + 3.5:.1f}" font-size="9" text-anchor="{"start" if sd == "L" else "end"}" fill="#333">{escape(p.split(".")[-1])}</text>')
+                if len(c['pins']) <= 2:                     # ký hiệu 2 chân: số chân ghi phía trên chân
+                    out.append(f'<text x="{(x0 + x1) / 2:.1f}" y="{y1 - 3:.1f}" font-size="8" text-anchor="middle" fill="#666">{escape(p.split(".")[-1])}</text>')
+                else:
+                    tx = x0 + (4 if sd == 'L' else -4)
+                    out.append(f'<text x="{tx:.1f}" y="{y1 + 3.5:.1f}" font-size="9" text-anchor="{"start" if sd == "L" else "end"}" fill="#333">{escape(p.split(".")[-1])}</text>')
                 pin_pos[p] = (x1, y1)
 
-    # --- vẽ dây ---
     wires, color_of, size_of = [], {}, {}
     for k, n in enumerate(nets):
         cnt = sum(p in pin_pos for p in n['pins'])
@@ -152,8 +278,11 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40):
         hb = hbound(pin_rel[a][0], pin_rel[b][0])
         xs = vstart[bs] + (vlane[(bs, k)] + 1) * lane_gap
         xt = vstart[bt] + (vlane[(bt, k)] + 1) * lane_gap
-        yc = hstart[hb] + (hlane[(hb, k)] + 1) * lane_gap
-        pts = [(xa, ya), (xs, ya), (xs, yc), (xt, yc), (xt, yb), (xb, yb)]
+        if bs == bt:                                   # cùng kênh dọc: đi thẳng trong kênh, không vòng xuống kênh ngang
+            pts = [(xa, ya), (xs, ya), (xs, yb), (xb, yb)]
+        else:
+            yc = hstart[hb] + (hlane[(hb, k)] + 1) * lane_gap
+            pts = [(xa, ya), (xs, ya), (xs, yc), (xt, yc), (xt, yb), (xb, yb)]
         d = ' '.join(f'{x:.1f},{y:.1f}' for x, y in pts)
         sw = 1.1 if size_of[k] > big_net else 1.7
         wires.append(f'<polyline points="{d}" fill="none" stroke="{color_of[k]}" stroke-width="{sw}" '
@@ -193,6 +322,6 @@ def from_gerber_result(r):
     comps = []
     for c in r['components']:
         ps = sorted(by.get(c['ref'], []), key=lambda p: int(p['name'].split('.')[-1]))
-        comps.append({'ref': c['ref'], 'value': c.get('value', ''), 'x': c['x'], 'y': -c['y'],
+        comps.append({'ref': c['ref'], 'value': c.get('value', ''), 'footprint': c.get('footprint', ''), 'x': c['x'], 'y': -c['y'],
                       'pins': [p['name'] for p in ps]})
     return comps, [{'name': n['name'], 'pins': n['pads']} for n in r['nets']]
