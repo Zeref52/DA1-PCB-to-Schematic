@@ -2,65 +2,86 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>Demo PCB to Schematic</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vẽ lại schematic từ file Gerber</title>
+  <link rel="stylesheet" href="/static/ui.css" />
 </head>
-<body>
-  <nav class="modes"><a class="active" href="/">Đầu vào: file Gerber</a><a href="/image">Đầu vào: ảnh chụp bo mạch</a></nav>
-  <h1>Demo Phần mềm hỗ trợ vẽ schematic từ PCB</h1>
+<body class="gerber">
+<header class="top">
+  <div class="brand">
+    <h1>Vẽ lại schematic từ bo mạch 2 lớp</h1>
+    <p>Đồ án 1 · ĐHBK Hà Nội</p>
+  </div>
+  <nav class="modes" aria-label="Chọn đầu vào">
+    <a class="active" href="/" aria-current="page">File Gerber</a><a href="/image">Ảnh chụp bo</a>
+  </nav>
+</header>
 
-  <section>
-    <label for="fileInput">Chọn file ZIP PCB:</label>
-    <input type="file" id="fileInput" accept=".zip" />
-    <button id="analyzeBtn">Phân tích</button>
-    <span id="status"></span>
+<main>
+  <section class="card">
+    <h2>Tải lên file Gerber</h2>
+    <div class="upload">
+      <label for="fileInput">File .zip gồm Gerber đồng hai mặt, file khoan (và .pos nếu có):</label>
+      <input type="file" id="fileInput" accept=".zip" />
+      <button id="analyzeBtn" class="primary">Phân tích</button>
+      <span id="status" class="muted"></span>
+    </div>
+    <p class="hint">Xuất Gerber từ KiCad với tuỳ chọn <b>Use extended X2 format</b> để phần mềm nhận được lớp đồng và chấm điểm tự động.</p>
+    <div id="error"></div>
+    <div id="metrics"></div>
   </section>
 
-  <section id="error"></section>
+  <section class="card" id="checksCard" hidden>
+    <h2>Kiểm tra netlist <span id="nChecks" class="badge"></span></h2>
+    <ul id="checks" class="checks"></ul>
+  </section>
 
-  <section id="metrics"></section>
-
-  <!-- Wrapper chứa ảnh PCB và danh sách net ngang hàng -->
-  <section id="pcbAndNets">
-    <section id="pcbImages">
-      <h3>Ảnh PCB <span id="selectedNet"></span></h3>
-      <button id="btnTop">Mặt Top</button>
-      <button id="btnBottom">Mặt Bottom</button>
-      <button id="btnClear">Bỏ tô sáng</button>
-      <div id="pcbSVGContainer"></div>
-    </section>
-
-    <section id="nets">
-      <h3>Danh sách net <small>(bấm vào một net để tô sáng trên ảnh PCB)</small></h3>
-      
-      <div id="netsButtons">
-        <button id="btnJson">Tải netlist (JSON)</button>
-        <button id="btnCsv">Tải netlist (CSV)</button>
-        <button id="btnKicad">Tải netlist KiCad (.net)</button>
+  <section class="card" id="pcbAndNets">
+    <div class="split">
+      <div id="pcbImages">
+        <div class="toolbar">
+          <h3>Ảnh PCB</h3>
+          <div class="group" role="group" aria-label="Mặt bo"><button id="btnTop" class="seg">Mặt trên</button><button id="btnBottom" class="seg">Mặt dưới</button></div>
+          <button id="btnClear" class="ghost">Bỏ tô sáng</button>
+          <span id="selectedNet"></span>
+        </div>
+        <div id="pcbSVGContainer"></div>
       </div>
-      
-      <div id="netsContent">
-        <table>
-          <thead><tr><th>Net</th><th>Số chân</th><th>Các chân</th></tr></thead>
-          <tbody id="netsBody"></tbody>
-        </table>
+      <div id="nets">
+        <div class="toolbar">
+          <h3>Danh sách net</h3>
+          <span class="muted">bấm một net để tô sáng</span>
+        </div>
+        <div id="netsButtons" class="toolbar">
+          <button id="btnKicad">Netlist KiCad (.net)</button>
+          <button id="btnCsv" class="ghost">CSV</button>
+          <button id="btnJson" class="ghost">JSON</button>
+        </div>
+        <div id="netsContent">
+          <table>
+            <thead><tr><th>Net</th><th>Số chân</th><th>Các chân</th></tr></thead>
+            <tbody id="netsBody"></tbody>
+          </table>
+        </div>
       </div>
-    </section>
+    </div>
   </section>
 
-  <section id="components">
-    <h3>Danh sách linh kiện</h3>
-    <table>
-      <thead><tr><th>Ref</th><th>Value</th><th>Footprint</th><th>Mặt</th></tr></thead>
-      <tbody id="componentsBody"></tbody>
-    </table>
+  <section class="card" id="components">
+    <h2>Danh sách linh kiện</h2>
+    <div class="scroll short">
+      <table>
+        <thead><tr><th>Ref</th><th>Value</th><th>Footprint</th><th>Mặt</th></tr></thead>
+        <tbody id="componentsBody"></tbody>
+      </table>
+    </div>
   </section>
 
-  <section id="schematic">
-    <h3>Schematic</h3>
+  <section class="card" id="schematic">
+    <h2>Schematic</h2>
     <div id="schematicSVGContainer"></div>
   </section>
-
-  <script src="/static/app.js"></script>
+</main>
+<script src="/static/app.js"></script>
 </body>
 </html>

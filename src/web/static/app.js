@@ -47,12 +47,13 @@ function displayResults() {
     // Khi chưa có kết quả, co khung lại
     $('pcbSVGContainer').classList.add('empty');
     $('nets').classList.add('empty');
-    $('pcbSVGContainer').innerHTML = '<p style="color:#666; text-align:center; margin-top:40px;"></p>';
+    $('pcbSVGContainer').innerHTML = '<p style="color:#a9bcb3; text-align:center; margin-top:46px;">Chọn file .zip rồi bấm Phân tích để xem hai mặt bo.</p>';
     $('netsBody').innerHTML = '';
     $('selectedNet').textContent = '';
     $('metrics').innerHTML = '';
     $('componentsBody').innerHTML = '';
     $('schematicSVGContainer').innerHTML = '';
+    $('checksCard').hidden = true;
     return;
   }
 
@@ -69,6 +70,23 @@ function displayResults() {
        &nbsp;|&nbsp; Net khớp hoàn toàn: ${fmt(s.net_exact_match)}</p>
     <p>Tỷ lệ gán linh kiện đúng: <b>${(s.component_accuracy * 100).toFixed(1)} %</b></p>`
     : '<h3>Điểm phân tích</h3><p>File không có đáp án (netlist attributes) nên không chấm điểm.</p>';
+
+  // Kiểm tra netlist (linh kiện 2 chân bị chập, net 1 chân, chân hở…)
+  const cs = result.checks || [];
+  const LV = { error: 'Lỗi', warn: 'Cảnh báo', info: 'Ghi chú' };
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const bad = cs.filter(c => c.level !== 'info').length;
+  $('checksCard').hidden = false;
+  $('nChecks').textContent = bad || '✓';
+  $('nChecks').classList.toggle('zero', !bad);
+  $('checks').innerHTML = cs.length ? cs.map((c, k) =>
+    `<li class="${c.level}" data-k="${k}"><span class="lv">${LV[c.level]}</span><span class="msg">${esc(c.msg)}</span></li>`).join('')
+    : '<li class="ok">Không phát hiện lỗi nào.</li>';
+  $('checks').querySelectorAll('li[data-k]').forEach(li => li.addEventListener('click', () => {
+    const c = cs[+li.dataset.k];
+    selectedNet = c.net || (c.pins.length ? (result.nets.find(n => n.pads.includes(c.pins[0])) || {}).name : null) || null;
+    drawPCB();
+  }));
 
   // Bảng linh kiện
   $('componentsBody').innerHTML = result.components.map(c =>

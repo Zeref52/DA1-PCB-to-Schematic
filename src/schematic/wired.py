@@ -10,6 +10,7 @@ chân đích → vào chân đích. Vì kênh nằm ngoài ký hiệu nên dây 
 Mỗi net có một làn lệch nhẹ và một màu riêng để dễ phân biệt.
 """
 import math
+import re
 from collections import defaultdict
 from html import escape
 import networkx as nx
@@ -17,6 +18,63 @@ import networkx as nx
 PITCH, STUB, BOX_W, GAP = 18, 16, 90, 70
 PALETTE = ['#c0392b', '#2471a3', '#1e8449', '#b9770e', '#7d3c98', '#117a65', '#a04000', '#2e4053',
            '#d35400', '#1f618d', '#239b56', '#af601a', '#6c3483', '#148f77', '#922b21', '#283747']
+
+
+_GROUND = re.compile(r'^(?:(?:GND|AGND|DGND|PGND|VSS|EARTH|GROUND)(?![A-Z0-9])(?!_?SENSE)|0V(?![\d.]))', re.I)
+_POWER = re.compile(r'(?<![A-Z])(VCC|VDD|VEE|VBAT|VIN)(?![A-Z])|PWR|(?<![\w.])\+?\d+(\.\d+)?V\d*(?![\w])|(?<![\w])\d+V\d+', re.I)
+
+
+def net_role(name, n_pins, big_net=12):
+    """Cách vẽ một net trong schematic:
+    'ground' – net mass (GND, VSS…): ký hiệu đất ở từng chân, không kéo dây;
+    'power'  – net nguồn (VCC, VDD, +5V, 3V3, PWR…): ký hiệu nguồn ở từng chân;
+    'flag'   – net quá nhiều chân (> big_net) không rõ tên: nhãn cờ ghi tên net ở từng chân;
+    'wire'   – còn lại: nối dây như thường."""
+    n = (name or '').lstrip('/')
+    if _GROUND.match(n):
+        return 'ground'
+    if _POWER.search(n):
+        return 'power'
+    if n_pins > big_net:
+        return 'flag'
+    return 'wire'
+
+
+def _symbol_extent(role, name):
+    """Khoảng ký hiệu chìa ra ngoài đầu chân theo phương ngang (px) – để chừa chỗ trong kênh đi dây."""
+    if role == 'flag':
+        return 9 + 5 + 6 + 5.2 * len(name)
+    if role == 'power':
+        return 9 + max(7, 2.4 * len(name))
+    return 9 + 7 if role == 'ground' else 0
+
+
+def _role_symbol(role, name, x, y, side):
+    """Ký hiệu đặt ở đầu ngoài của chân (x, y); side 'L' = chân bên trái (ký hiệu chìa sang trái)."""
+    d = -1 if side == 'L' else 1
+    xe = x + d * 9
+    nm = escape(name)
+    g = [f'<g data-net="{nm}" data-role="{role}" stroke="#000" stroke-width="1.3" fill="none">',
+         f'<line x1="{x:.1f}" y1="{y:.1f}" x2="{xe:.1f}" y2="{y:.1f}"/>']
+    if role == 'ground':
+        g.append(f'<line x1="{xe:.1f}" y1="{y:.1f}" x2="{xe:.1f}" y2="{y + 8:.1f}"/>')
+        for i, hw in enumerate((7, 4.5, 2)):
+            yy = y + 8 + i * 3
+            g.append(f'<line x1="{xe - hw:.1f}" y1="{yy:.1f}" x2="{xe + hw:.1f}" y2="{yy:.1f}"/>')
+        if name.lstrip('/').upper() != 'GND':          # mass khác (AGND, VSS…) ghi tên để không lẫn với GND
+            g.append(f'<text x="{xe:.1f}" y="{y + 24:.1f}" font-size="7.5" text-anchor="middle" fill="#000" stroke="none">{nm}</text>')
+    elif role == 'power':
+        g.append(f'<line x1="{xe:.1f}" y1="{y:.1f}" x2="{xe:.1f}" y2="{y - 8:.1f}"/>')
+        g.append(f'<line x1="{xe - 7:.1f}" y1="{y - 8:.1f}" x2="{xe + 7:.1f}" y2="{y - 8:.1f}"/>')
+        g.append(f'<text x="{xe:.1f}" y="{y - 11:.1f}" font-size="8" text-anchor="middle" fill="#000" stroke="none">{nm}</text>')
+    else:                                                        # nhãn cờ
+        w = 6 + 5.2 * len(name)
+        x2 = xe + d * w
+        pts = [(xe, y), (xe + d * 5, y - 6), (x2, y - 6), (x2, y + 6), (xe + d * 5, y + 6)]
+        g.append('<polygon points="' + ' '.join(f'{a:.1f},{b:.1f}' for a, b in pts) + '" fill="#fff"/>')
+        g.append(f'<text x="{(xe + d * 5 + x2) / 2:.1f}" y="{y + 3:.1f}" font-size="8.5" text-anchor="middle" fill="#000" stroke="none">{nm}</text>')
+    g.append('</g>')
+    return ''.join(g)
 
 
 def _kind(ref, value='', footprint=''):
@@ -166,7 +224,7 @@ def _place(comps, syms, nets, ncol, big_net, iters=4000, seed=0):
     return [r for r in rows if any(r)], best
 
 
-def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40, optimize=True):
+def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40, optimize=True, power_symbols=True):
     """components: [{'ref','value','x','y','pins':[tên chân theo thứ tự số]}]
     nets: [{'name','pins':[...]}].
 
@@ -178,13 +236,19 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40, optim
         net khác nhau chỉ cắt nhau chứ không bao giờ chồng lên nhau. Độ rộng kênh tự nới theo số làn.
       - Net vào kênh từ ô bên trái được xếp làn bên trái, net từ ô bên phải xếp làn bên phải,
         để đoạn dây ngang từ chân vào làn ít bị cắt nhau.
-    Net nhiều hơn `big_net` chân (thường là GND/VCC) vẽ màu đen, nét mảnh hơn."""
+    Net mass/nguồn (theo tên) và net nhiều hơn `big_net` chân không kéo dây: mỗi chân có ký hiệu đất,
+    ký hiệu nguồn hoặc nhãn cờ ghi tên net (xem net_role). power_symbols=False: mọi net đều nối dây."""
     comps = [c for c in components if c['pins']]
     if not comps:
         return '<svg xmlns="http://www.w3.org/2000/svg" width="260" height="40"><text x="10" y="25">Không có linh kiện</text></svg>'
     ncol = max(1, math.ceil(math.sqrt(len(comps) * 1.4)))
     syms = {c['ref']: _symbol(c['ref'], c['pins']) for c in comps}
-    rows, _ = _place(comps, syms, nets, ncol, big_net) if optimize else _place(comps, syms, nets, ncol, big_net, iters=0)
+    present = {p for c in comps for p in c['pins']}
+    role = {k: (net_role(n['name'], sum(p in present for p in n['pins']), big_net) if power_symbols else 'wire')
+            for k, n in enumerate(nets)}
+    wire_nets = [n for k, n in enumerate(nets) if role[k] == 'wire']
+    rows, _ = (_place(comps, syms, wire_nets, ncol, big_net) if optimize
+               else _place(comps, syms, wire_nets, ncol, big_net, iters=0))
     nrow = len(rows)
     cell_w = max(s[0] for s in syms.values()) + 2 * STUB + 24
     row_h = [max(syms[c['ref']][1] for c in r if c) + 46 for r in rows]
@@ -203,7 +267,7 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40, optim
     edges = []
     for k, n in enumerate(nets):
         pins = [p for p in n['pins'] if p in pin_rel]
-        if len(pins) < 2:
+        if len(pins) < 2 or role[k] != 'wire':
             continue
         G = nx.Graph()
         for i, a in enumerate(pins):
@@ -236,7 +300,24 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40, optim
     for bnd, used in huse.items():
         for i, k in enumerate(sorted(used)):
             hlane[(bnd, k)] = i
-    vw = [max(min_gap, (len(vuse.get(b, {})) + 1) * lane_gap) for b in range(ncol + 1)]
+    # chừa chỗ cho ký hiệu nguồn/mass/nhãn cờ ở hai mép kênh dọc: chân phải (R) của cột bên trái chìa
+    # vào mép trái kênh, chân trái (L) của cột bên phải chìa vào mép phải kênh
+    margin = (cell_w - max(s[0] for s in syms.values())) / 2 - STUB    # khoảng trống sẵn có giữa đầu chân và mép ô
+    ext_l, ext_r = defaultdict(float), defaultdict(float)
+    for k, n in enumerate(nets):
+        if role[k] == 'wire':
+            continue
+        e = _symbol_extent(role[k], n['name'])
+        for p in n['pins']:
+            if p in pin_rel:
+                ri, ci, _x, _y, sd, _o, _w = pin_rel[p]
+                if sd == 'R':
+                    ext_l[ci + 1] = max(ext_l[ci + 1], e - margin + 4)
+                else:
+                    ext_r[ci] = max(ext_r[ci], e - margin + 4)
+    ext_l = {b: max(0.0, v) for b, v in ext_l.items()}
+    ext_r = {b: max(0.0, v) for b, v in ext_r.items()}
+    vw = [max(min_gap, ext_l.get(b, 0) + (len(vuse.get(b, {})) + 1) * lane_gap + ext_r.get(b, 0)) for b in range(ncol + 1)]
     hw = [max(min_gap, (len(huse.get(b, {})) + 1) * lane_gap) for b in range(nrow + 1)]
     col_x = [sum(vw[:c + 1]) + c * cell_w for c in range(ncol)]
     row_y = [sum(hw[:r + 1]) + sum(row_h[:r]) for r in range(nrow)]
@@ -276,8 +357,8 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40, optim
         (xa, ya), (xb, yb) = pin_pos[a], pin_pos[b]
         bs, bt = vbound(a), vbound(b)
         hb = hbound(pin_rel[a][0], pin_rel[b][0])
-        xs = vstart[bs] + (vlane[(bs, k)] + 1) * lane_gap
-        xt = vstart[bt] + (vlane[(bt, k)] + 1) * lane_gap
+        xs = vstart[bs] + ext_l.get(bs, 0) + (vlane[(bs, k)] + 1) * lane_gap
+        xt = vstart[bt] + ext_l.get(bt, 0) + (vlane[(bt, k)] + 1) * lane_gap
         if bs == bt:                                   # cùng kênh dọc: đi thẳng trong kênh, không vòng xuống kênh ngang
             pts = [(xa, ya), (xs, ya), (xs, yb), (xb, yb)]
         else:
@@ -289,6 +370,11 @@ def render_wired_svg(components, nets, big_net=12, lane_gap=8, min_gap=40, optim
                      f'stroke-linejoin="round" data-net="{escape(name)}"/>')
     for k, n in enumerate(nets):
         pins = [p for p in n['pins'] if p in pin_pos]
+        if role[k] != 'wire':
+            for p in pins:
+                x, y = pin_pos[p]
+                wires.append(_role_symbol(role[k], n['name'], x, y, pin_rel[p][4]))
+            continue
         if len(pins) < 2:
             continue
         for p in pins:

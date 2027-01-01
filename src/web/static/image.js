@@ -9,7 +9,36 @@ const state = {
   components: [],                 // {ref, value, box:[x0,y0,x1,y1], pin1:[x,y]|null}  (toạ độ 0..1, nhìn từ mặt top)
   edits: { top: [], bottom: [] }, // nét cọ: {mode:'add'|'erase', r, points:[[x,y]...]} (px ảnh đã nắn)
   sel: -1, result: null, rside: 'top', selNet: null, netColor: {},
+  labels: {},                     // tên net gắn theo chân: {'U1.7': 'GND'}
+  selPins: new Set(), selComp: null, schZoom: 1,
 };
+
+// ======================================================================= thông báo, trạng thái bận, thanh bước
+let toastT = null;
+function say(msg, kind = '') {            // kind: '' | 'err' | 'wrn'
+  const t = $('toast');
+  if (!msg) { t.hidden = true; return; }
+  t.textContent = msg; t.className = 'toast ' + kind; t.hidden = false;
+  clearTimeout(toastT); toastT = setTimeout(() => (t.hidden = true), kind === 'err' ? 9000 : 4500);
+  $('status').textContent = kind === 'err' ? msg : '';
+}
+async function busy(btn, fn) {
+  if (btn) { btn.disabled = true; btn.classList.add('busy'); }
+  try { return await fn(); } finally { if (btn) { btn.disabled = false; btn.classList.remove('busy'); } }
+}
+function updateSteps() {
+  const done = [
+    !!(state.photos.top || state.photos.bottom),
+    !!state.flat,
+    state.components.some((c) => !c.suggested),
+    !!state.result,
+  ];
+  const cur = done.indexOf(false);
+  document.querySelectorAll('.rail li').forEach((li, i) => {
+    li.classList.toggle('done', done[i]); li.classList.toggle('current', i === cur);
+  });
+  $('pickTop').classList.toggle('ok', !!state.photos.top); $('pickBot').classList.toggle('ok', !!state.photos.bottom);
+}
 
 // ======================================================================= Bước 1: ảnh, cấu hình
 function loadPhoto(side, file) {
@@ -17,7 +46,7 @@ function loadPhoto(side, file) {
   state.files[side] = file;
   $(side === 'top' ? 'nameTop' : 'nameBot').textContent = file.name;
   const img = new Image();
-  img.onload = () => { state.photos[side] = img; drawCorners(side); };
+  img.onload = () => { state.photos[side] = img; drawCorners(side); updateSteps(); };
   img.src = URL.createObjectURL(file);
 }
 $('fTop').onchange = (e) => loadPhoto('top', e.target.files[0]);
@@ -27,7 +56,8 @@ $('cBotCam').onchange = (e) => loadPhoto('bottom', e.target.files[0]);
 
 const boardMM = () => { const w = +$('bw').value, h = +$('bh').value; return w > 0 && h > 0 ? [w, h] : null; };
 const params = () => ({ copper_offset: +$('pOff').value, invert: $('pInv').checked, silk_mode: $('pSilk').value, channel: $('pChan').value, align: $('pAlign').checked });
-const meta = () => ({ corners: state.corners, board_mm: boardMM(), components: state.components, params: params(), edits: state.edits });
+const meta = () => ({ corners: state.corners, board_mm: boardMM(), components: state.components, params: params(), edits: state.edits,
+  net_labels: state.labels });
 
 $('btnSaveMeta').onclick = () => download('meta.json', JSON.stringify(meta(), null, 1), 'application/json');
 $('fMeta').onchange = async (e) => {
@@ -35,6 +65,7 @@ $('fMeta').onchange = async (e) => {
   state.corners = m.corners || state.corners;
   state.components = (m.components || []).map((c) => ({ pin1: null, value: '', ...c }));
   state.edits = { top: [], bottom: [], ...(m.edits || {}) };
+  state.labels = m.net_labels || {};
   if (m.board_mm) { $('bw').value = m.board_mm[0]; $('bh').value = m.board_mm[1]; }
   const p = m.params || {};
   if (p.copper_offset != null) { $('pOff').value = p.copper_offset; $('pOffV').textContent = p.copper_offset; }
@@ -42,7 +73,8 @@ $('fMeta').onchange = async (e) => {
   if (p.silk_mode) $('pSilk').value = p.silk_mode;
   if (p.channel) $('pChan').value = p.channel;
   if ('align' in p) $('pAlign').checked = p.align;
-  SIDES.forEach(drawCorners); renderCompTable(); drawFlat();
+  SIDES.forEach(drawCorners); renderCompTable(); drawFlat(); updateSteps();
+  say('Đã mở cấu hình. Bấm Nắn thẳng ảnh để tiếp tục.');
 };
 
 // ======================================================================= Bước 2: 4 góc + kính lúp
@@ -95,7 +127,7 @@ for (const side of SIDES) {
   c.onmouseup = () => (cornerDrag = null);
   c.onmouseleave = () => { lp[side].style.display = 'none'; cornerDrag = null; };
 }
-$('btnAuto').onclick = async () => {
+$('btnAuto').onclick = () => busy($('btnAuto'), async () => {
   const fd = new FormData();
   for (const side of SIDES) if (state.files[side]) fd.append(side, state.files[side]);
   if (![...fd.keys()].length) { $('autoInfo').textContent = 'Hãy chọn ảnh ở Bước 1 trước.'; return; }
@@ -111,7 +143,7 @@ $('btnAuto').onclick = async () => {
     }
     $('autoInfo').textContent = msg.join(' · ') + ' – kéo góc để chỉnh nếu lệch.';
   } catch (err) { $('autoInfo').textContent = err.message; }
-};
+});
 document.querySelectorAll('[data-reset]').forEach((b) => (b.onclick = () => { state.corners[b.dataset.reset] = []; drawCorners(b.dataset.reset); }));
 
 // ======================================================================= gọi API
@@ -134,7 +166,6 @@ const loadImg = (img, b64) => new Promise((ok) => { img.onload = ok; img.src = '
 
 // ======================================================================= Bước 3: nắn thẳng, công cụ
 async function rectify() {
-  $('status').textContent = 'Đang nắn ảnh...';
   try {
     const f = await post('/api/rectify');
     const imgs = {};
@@ -150,11 +181,14 @@ async function rectify() {
                   : al.reason ? ` · căn hai mặt: ${al.reason}` : '');
     $('glareWarn').textContent = glare.length ? `⚠ Ảnh có vệt chói (${glare.join(', ')} diện tích bo): đồng trong vùng chói bị bỏ qua. ` +
       'Nên chụp lại với ánh sáng tản (không bật flash, nghiêng đèn), hoặc tô đồng bằng cọ ở vùng đó.' : '';
-    $('status').textContent = '';
-    drawFlat();
-  } catch (err) { $('status').textContent = err.message; }
+    drawFlat(); updateSteps();
+  } catch (err) { say(err.message, 'err'); }
 }
-$('btnRectify').onclick = rectify;
+$('btnRectify').onclick = () => busy($('btnRectify'), async () => {
+  if (!SIDES.some((s) => state.photos[s] && state.corners[s].length === 4)) { say('Cần ít nhất một ảnh đã đặt đủ 4 góc.', 'wrn'); return; }
+  await rectify();
+  if (state.flat) { say('Đã nắn thẳng. Khoanh linh kiện hoặc bấm Gợi ý linh kiện.'); $('s3').scrollIntoView({ behavior: 'smooth' }); }
+});
 let tmr = null;
 const refreshSoon = () => { clearTimeout(tmr); if (state.flat) tmr = setTimeout(rectify, 450); };
 ['pOff', 'pInv', 'pSilk', 'pChan', 'pAlign'].forEach((id) => ($(id).oninput = () => { $('pOffV').textContent = $('pOff').value; refreshSoon(); }));
@@ -285,7 +319,7 @@ cf.onmouseup = (e) => {
     }
   }
   state.components.forEach((c) => { const b = c.box; c.box = [Math.min(b[0], b[2]), Math.min(b[1], b[3]), Math.max(b[0], b[2]), Math.max(b[1], b[3])]; });
-  renderCompTable(); drawFlat();
+  renderCompTable(); drawFlat(); updateSteps();
 };
 document.addEventListener('keydown', (e) => {
   if ((e.key === 'Delete' || e.key === 'Backspace') && state.sel >= 0 && document.activeElement.tagName !== 'INPUT' &&
@@ -303,6 +337,7 @@ function renderCompTable() {
     if (c[td.dataset.k] !== v) { c[td.dataset.k] = v; if (td.dataset.k === 'ref') delete c.suggested; }
     renderCompTable(); drawFlat(); }));
   tb.querySelectorAll('[data-del]').forEach((b) => (b.onclick = () => { state.components.splice(+b.dataset.del, 1); state.sel = -1; renderCompTable(); drawFlat(); }));
+  updateSteps();
 }
 
 cf.ondblclick = (e) => {   // đặt tên cho hộp (nhất là hộp gợi ý)
@@ -318,92 +353,199 @@ cf.ondblclick = (e) => {   // đặt tên cho hộp (nhất là hộp gợi ý)
   }
   state.sel = i; renderCompTable(); drawFlat();
 };
-$('btnSuggest').onclick = async () => {
-  if (!state.flat) { $('status').textContent = 'Hãy nắn thẳng ảnh trước (Bước 2).'; return; }
-  $('status').textContent = 'Đang tìm linh kiện...';
+$('btnSuggest').onclick = () => busy($('btnSuggest'), async () => {
+  if (!state.flat) { say('Hãy nắn thẳng ảnh trước (bước 2).', 'wrn'); return; }
   try {
     state.components = state.components.filter((c) => !c.suggested);   // gợi ý lại từ đầu, giữ hộp đã nhận
     const j = await post('/api/suggest-components');
     state.components.push(...j.suggestions.map((c) => ({ ...c, suggested: true })));
     state.sel = -1; renderCompTable(); drawFlat();
-    $('status').textContent = j.suggestions.length ? `Có ${j.suggestions.length} hộp gợi ý – kiểm tra, đặt tên, xoá hộp sai.`
-                                                   : 'Không tìm thêm được linh kiện nào.';
-  } catch (err) { $('status').textContent = err.message; }
-};
+    say(j.suggestions.length ? `Có ${j.suggestions.length} hộp gợi ý – kiểm tra, đặt tên, xoá hộp sai.`
+                             : 'Không tìm thêm được linh kiện nào.', j.suggestions.length ? '' : 'wrn');
+  } catch (err) { say(err.message, 'err'); }
+});
 $('btnClearSug').onclick = () => { state.components = state.components.filter((c) => !c.suggested); state.sel = -1; renderCompTable(); drawFlat(); };
 
 // ======================================================================= Bước 4: phân tích, hiển thị
-$('btnAnalyze').onclick = async () => {
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const natural = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
+const SUPPLY = { ground: /^(GND|AGND|DGND|PGND|VSS|EARTH|GROUND)(?![A-Z0-9])|^0V(?![\d.])/i,
+                 power: /(^|[^A-Z])(VCC|VDD|VEE|VBAT|VIN)(?![A-Z])|PWR|^\+?\d+([.,]\d+)?V\d*$|^\d+V\d+$/i };
+const roleOf = (name) => (SUPPLY.ground.test(name) ? 'ground' : SUPPLY.power.test(name) ? 'power' : '');
+
+$('btnAnalyze').onclick = () => busy($('btnAnalyze'), async () => {
   if (!state.components.length &&
-      !confirm('Chưa khoanh linh kiện nào (Bước 3) hoặc chưa mở meta.json.\n' +
+      !confirm('Chưa khoanh linh kiện nào (bước 3) hoặc chưa mở meta.json.\n' +
                'Nếu phân tích ngay, mọi chân sẽ bị coi là điểm đo (TP) và schematic sẽ trống.\nVẫn phân tích?')) return;
   const nSug = state.components.filter((c) => c.suggested).length;
   if (nSug && !confirm(`Còn ${nSug} hộp gợi ý chưa đặt tên (R?1, C?2…).\nVẫn phân tích với tên tạm?`)) return;
-  $('status').textContent = 'Đang phân tích...';
   try {
     const r = await post('/api/analyze-images');
-    state.result = r; state.selNet = null;
-    r.nets.forEach((n, k) => (state.netColor[n.name] = `hsl(${(k * 137.5) % 360},85%,55%)`));
+    state.result = r; state.selNet = null; state.selPins = new Set(); state.selComp = null;
     showResult();
-    $('status').textContent = '';
-  } catch (err) { $('status').textContent = err.message; }
-};
-function setRSide(s) { state.rside = s; $('rTop').classList.toggle('active', s === 'top'); $('rBot').classList.toggle('active', s === 'bottom'); drawBoard(); }
-$('rTop').onclick = () => setRSide('top');
-$('rBot').onclick = () => setRSide('bottom');
-['lyIsl', 'lyPin', 'lyVia', 'lyComp'].forEach((id) => ($(id).onchange = drawBoard));
-$('btnClear').onclick = () => selectNet(null);
+    const e = r.checks.filter((c) => c.level === 'error').length, w = r.checks.filter((c) => c.level === 'warn').length;
+    say(e || w ? `Phân tích xong: ${e} lỗi, ${w} cảnh báo – xem tab Kiểm tra.` : 'Phân tích xong, không phát hiện lỗi nào.', e ? 'err' : w ? 'wrn' : '');
+    updateSteps();
+    $('result').scrollIntoView({ behavior: 'smooth' });
+  } catch (err) { say(err.message, 'err'); }
+});
+
+// ----- cách xem: một mặt, hai mặt cạnh nhau, nhìn xuyên (chồng hai mặt)
+const MODES = { rTop: 'top', rBot: 'bottom', rBoth: 'both', rXray: 'xray' };
+function setMode(m) {
+  const imgs = state.result ? state.result.images : {};
+  if ((m === 'both' || m === 'xray') && !(imgs.top && imgs.bottom)) { say('Cần ảnh cả hai mặt để xem kiểu này.', 'wrn'); return; }
+  state.rside = m;
+  Object.entries(MODES).forEach(([id, v]) => $(id).classList.toggle('active', v === m));
+  $('xrayBox').hidden = m !== 'xray';
+  drawBoards();
+}
+Object.entries(MODES).forEach(([id, v]) => ($(id).onclick = () => setMode(v)));
+$('xray').oninput = () => document.querySelectorAll('.board img.under').forEach((im) => (im.style.opacity = $('xray').value / 100));
+['lyIsl', 'lyPin', 'lyVia', 'lyComp'].forEach((id) => ($(id).onchange = drawBoards));
+$('btnClear').onclick = () => { $('q').value = ''; selectNet(null); };
+
+// ----- tab bên phải
+document.querySelectorAll('.tab').forEach((t) => (t.onclick = () => showTab(t.id)));
+function showTab(id) {
+  document.querySelectorAll('.tab').forEach((t) => { t.classList.toggle('active', t.id === id); $(t.dataset.pane).hidden = t.id !== id; });
+}
+
+function colorNets() {
+  const r = state.result;
+  state.netColor = {};
+  r.nets.forEach((n, k) => {
+    const role = roleOf(n.name);
+    state.netColor[n.name] = role === 'ground' ? '#c9d4ce' : role === 'power' ? '#e0803a' : `hsl(${(k * 137.5) % 360},80%,55%)`;
+  });
+}
 
 function showResult() {
   const r = state.result;
   $('result').hidden = false;
-  $('summary').innerHTML = `<b>${r.components.length}</b> linh kiện · <b>${r.pins.length}</b> chân · <b>${r.islands.length}</b> đảo đồng ·
-    <b>${r.vias.length}</b> via · <b>${r.nets.length}</b> net`;
-  if (!r.images[state.rside]) state.rside = Object.keys(r.images)[0];
-  $('tNet').querySelector('tbody').innerHTML = r.nets.map((n) =>
-    `<tr data-net="${n.name}"><td><b style="color:${state.netColor[n.name]}">■</b> <b>${n.name}</b></td><td>${n.pins.join(', ')}</td><td>${n.route_text}</td></tr>`).join('');
-  $('tNet').querySelectorAll('tr[data-net]').forEach((tr) => (tr.onclick = () => selectNet(tr.dataset.net)));
-  $('tIsl').querySelector('tbody').innerHTML = r.islands.map((i) =>
-    `<tr data-net="${i.net}"><td><b>${i.id}</b></td><td>${i.side === 'top' ? 'trên' : 'dưới'}</td><td>${i.net}</td><td>${i.area_mm2}</td>
-     <td>${i.pins.join(', ')}</td><td>${i.components.join(', ')}</td><td>${i.vias.join(', ')}</td></tr>`).join('');
-  $('sch').innerHTML = r.schematic_wired_svg;
-  $('sch').querySelectorAll('[data-net]').forEach((el) => (el.onclick = () => selectNet(el.dataset.net)));
-  setRSide(state.rside);
+  colorNets();
+  const e = r.checks.filter((c) => c.level === 'error').length, w = r.checks.filter((c) => c.level === 'warn').length;
+  const stat = (v, l, cls = '') => `<div class="stat ${cls}"><b>${v}</b><span>${l}</span></div>`;
+  $('summary').innerHTML = stat(r.components.length, 'linh kiện') + stat(r.pins.length, 'chân') + stat(r.islands.length, 'đảo đồng') +
+    stat(r.vias.length, 'via') + stat(r.nets.length, 'net') + stat(e, 'lỗi', e ? 'err' : '') + stat(w, 'cảnh báo', w ? 'wrn' : '');
+  renderNets(); renderIslands(); renderChecks(); renderSch();
+  let m = state.rside;
+  const two = r.images.top && r.images.bottom;
+  if (((m === 'both' || m === 'xray') && !two) || ((m === 'top' || m === 'bottom') && !r.images[m])) m = Object.keys(r.images)[0];
+  setMode(m);
+}
+function renderNets() {
+  const r = state.result;
+  $('tNet').querySelector('tbody').innerHTML = r.nets.map((n) => {
+    const role = roleOf(n.name);
+    return `<tr data-net="${esc(n.name)}"><td><span class="sw" style="background:${state.netColor[n.name]}"></span><b>${esc(n.name)}</b>` +
+      (role ? `<span class="role ${role}">${role === 'ground' ? 'mass' : 'nguồn'}</span>` : '') +
+      (n.orig && n.orig !== n.name ? `<span class="orig">(${esc(n.orig)})</span>` : '') +
+      `<button class="rename" data-rename="${esc(n.name)}" title="Đặt tên net" aria-label="Đặt tên net ${esc(n.name)}">✎</button></td>` +
+      `<td>${esc(n.pins.join(', '))}</td><td>${esc(n.route_text)}</td></tr>`;
+  }).join('');
+  $('tNet').querySelectorAll('tr[data-net]').forEach((tr) => (tr.onclick = (ev) => {
+    if (ev.target.dataset.rename) return renameNet(ev.target.dataset.rename);
+    selectNet(tr.dataset.net === state.selNet ? null : tr.dataset.net);
+  }));
+}
+function renderIslands() {
+  $('tIsl').querySelector('tbody').innerHTML = state.result.islands.map((i) =>
+    `<tr data-net="${esc(i.net)}" data-isl="${i.id}"><td><b>${i.id}</b></td><td>${i.side === 'top' ? 'trên' : 'dưới'}</td><td>${esc(i.net)}</td><td>${i.area_mm2}</td>
+     <td>${esc(i.pins.join(', '))}</td><td>${esc(i.components.join(', '))}</td><td>${i.vias.join(', ')}</td></tr>`).join('');
+  $('tIsl').querySelectorAll('tr[data-isl]').forEach((tr) => (tr.onclick = () => showIsland(tr.dataset.isl)));
+}
+const LV = { error: 'Lỗi', warn: 'Cảnh báo', info: 'Ghi chú' };
+function renderChecks() {
+  const cs = state.result.checks, bad = cs.filter((c) => c.level !== 'info').length;
+  $('nChecks').textContent = cs.length ? bad || '✓' : '✓';
+  $('nChecks').classList.toggle('zero', !bad);
+  $('checks').innerHTML = cs.length ? cs.map((c, k) =>
+    `<li class="${c.level}" data-k="${k}" tabindex="0"><span class="lv">${LV[c.level]}</span><span class="msg">${esc(c.msg)}</span></li>`).join('')
+    : '<li class="ok">Không phát hiện lỗi: mọi linh kiện 2 chân không bị chập, không có net chỉ 1 chân, không có chân hở.</li>';
+  $('checks').querySelectorAll('li[data-k]').forEach((li) => {
+    li.onclick = li.onkeydown = (ev) => {
+      if (ev.type === 'keydown' && ev.key !== 'Enter') return;
+      const c = cs[+li.dataset.k];
+      $('checks').querySelectorAll('li').forEach((x) => x.classList.toggle('sel', x === li));
+      focusItems(c.net, c.pins, c.refs && c.refs.length === 1 && !c.net ? c.refs[0] : null);
+      $('info').innerHTML = `<b>${LV[c.level]}</b>: ${esc(c.msg)}` + (c.pins.length ? `<br>Chân liên quan: ${esc(c.pins.join(', '))}` : '');
+    };
+  });
+}
+function renderSch() {
+  $('sch').innerHTML = state.result.schematic_wired_svg;
+  $('sch').querySelectorAll('[data-net]').forEach((el) => (el.onclick = () => selectNet(el.dataset.net === state.selNet ? null : el.dataset.net)));
+  applyZoom();
+}
+
+// ----- tô sáng đồng bộ: bảng net, ảnh (mọi mặt đang xem), schematic
+function focusItems(net, pins, comp) {
+  state.selNet = net || null; state.selPins = new Set(pins || []); state.selComp = comp || null;
+  syncHighlight();
 }
 function selectNet(name) {
-  state.selNet = name && state.selNet !== name ? name : null;
-  $('tNet').querySelectorAll('tr[data-net]').forEach((tr) => tr.classList.toggle('sel', tr.dataset.net === state.selNet));
-  $('sch').querySelectorAll('[data-net]').forEach((el) => {
-    el.classList.toggle('dim', !!state.selNet && el.dataset.net !== state.selNet);
-    el.classList.toggle('hl', el.dataset.net === state.selNet);
-  });
-  if (state.selNet) {
-    const n = state.result.nets.find((x) => x.name === state.selNet);
-    $('info').innerHTML = `<b>${n.name}</b> nối ${n.pins.length} chân: ${n.pins.join(', ')}<br>Linh kiện: ${n.components.join(', ')}<br>Đường đi: ${n.route_text}`;
+  state.selNet = name || null; state.selPins = new Set(); state.selComp = null;
+  if (name) {
+    const n = state.result.nets.find((x) => x.name === name);
+    if (n) $('info').innerHTML = `<b>${esc(n.name)}</b> nối ${n.pins.length} chân: ${esc(n.pins.join(', '))}<br>Linh kiện: ${esc(n.components.join(', '))}<br>Đường đi: ${esc(n.route_text)}`;
   }
-  drawBoard();
+  syncHighlight();
 }
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-function drawBoard() {
-  const r = state.result, side = state.rside, svg = $('ovSvg');
+function syncHighlight() {
+  const sel = state.selNet;
+  $('tNet').querySelectorAll('tr[data-net]').forEach((tr) => tr.classList.toggle('sel', tr.dataset.net === sel));
+  $('tIsl').querySelectorAll('tr[data-net]').forEach((tr) => tr.classList.toggle('sel', tr.dataset.net === sel));
+  const row = sel && $('tNet').querySelector(`tr[data-net="${CSS.escape(sel)}"]`);
+  if (row && !$('paneNets').hidden) row.scrollIntoView({ block: 'nearest' });
+  $('sch').querySelectorAll('[data-net]').forEach((el) => {
+    el.classList.toggle('dim', !!sel && el.dataset.net !== sel);
+    el.classList.toggle('hl', el.dataset.net === sel);
+  });
+  drawBoards();
+}
+function showIsland(id) {
+  const i = state.result.islands.find((x) => x.id === id);
+  selectNet(i.net);
+  $('info').innerHTML = `<b>Đảo ${i.id}</b> (mặt ${i.side === 'top' ? 'trên' : 'dưới'}, ${i.area_mm2} mm², net ${esc(i.net)})<br>
+    Nối các chân: ${esc(i.pins.join(', ')) || '—'}<br>Đi qua linh kiện: ${esc(i.components.join(', ')) || '—'}<br>Via: ${i.vias.join(', ') || '—'}`;
+}
+
+// ----- vẽ bo: mỗi khung là ảnh + lớp SVG chú thích
+function drawBoards() {
+  const r = state.result;
+  if (!r) return;
+  const m = state.rside, box = $('boards');
+  const views = m === 'both' ? ['top', 'bottom'] : m === 'xray' ? ['xray'] : [m];
+  box.className = 'boards' + (m === 'both' ? ' both' : '');
+  box.innerHTML = views.map((v) => `<div class="boardbox">${m === 'both' ? `<div class="cap">${v === 'top' ? 'Mặt trên' : 'Mặt dưới (đã lật cho trùng mặt trên)'}</div>` : ''}
+    <div class="board" data-view="${v}"><img alt="Ảnh bo đã nắn thẳng" />${v === 'xray' ? '<img class="under" alt="" />' : ''}<svg></svg></div></div>`).join('');
+  box.querySelectorAll('.board').forEach((b) => drawBoard(b, b.dataset.view));
+}
+function drawBoard(el, view) {
+  const r = state.result, svg = el.querySelector('svg'), [img, under] = el.querySelectorAll('img');
   const Wb = r.board.width_px, Hb = r.board.height_px, ppm = r.board.px_per_mm, fs = Math.max(11, Wb / 95);
-  $('ovImg').src = 'data:image/jpeg;base64,' + r.images[side];
+  const sides = view === 'xray' ? ['top', 'bottom'] : [view];
+  img.src = 'data:image/jpeg;base64,' + r.images[view === 'xray' ? 'top' : view];
+  if (under) { under.src = 'data:image/jpeg;base64,' + r.images.bottom; under.style.opacity = $('xray').value / 100; }
   svg.setAttribute('viewBox', `0 0 ${Wb} ${Hb}`);
-  const op = (net) => (state.selNet && net !== state.selNet ? 0.1 : 1);
+  const focus = state.selNet || state.selPins.size || state.selComp;
+  const op = (net, pin) => (!focus ? 1 : (state.selNet && net === state.selNet) || (pin && state.selPins.has(pin)) ? 1 : 0.12);
   let s = '';
   if ($('lyIsl').checked)
     for (const i of r.islands) {
-      if (i.side !== side || i.contour.length < 3) continue;
-      const sel = i.net === state.selNet;
+      if (!sides.includes(i.side) || i.contour.length < 3) continue;
+      const sel = i.net === state.selNet, dash = view === 'xray' && i.side === 'bottom';
       s += `<polygon class="isl" data-id="${i.id}" points="${i.contour.map((p) => p.join(',')).join(' ')}"
-        fill="${state.netColor[i.net] || '#999'}" fill-opacity="${0.5 * op(i.net)}" stroke="${sel ? '#fff' : 'none'}" stroke-width="2"/>`;
+        fill="${state.netColor[i.net] || '#999'}" fill-opacity="${(dash ? 0.3 : 0.5) * op(i.net)}" stroke="${sel ? '#fff' : dash ? state.netColor[i.net] || '#999' : 'none'}"
+        stroke-width="2" ${dash ? 'stroke-dasharray="6 4"' : ''}/>`;
       s += `<text x="${i.x}" y="${i.y}" font-size="${fs}" fill="#fff" stroke="#000" stroke-width="3" paint-order="stroke" opacity="${op(i.net)}" pointer-events="none">${i.id}</text>`;
     }
   if ($('lyComp').checked)
     for (const c of r.components) {
-      const [x0, y0, x1, y1] = c.box;
-      s += `<rect x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" fill="none" stroke="#00e5ff" stroke-width="1.5"/>`;
-      s += `<text x="${x0 + 2}" y="${y0 - 3}" font-size="${fs}" fill="#00e5ff" stroke="#000" stroke-width="3" paint-order="stroke">${esc(c.ref)}</text>`;
+      const [x0, y0, x1, y1] = c.box, on = state.selComp === c.ref;
+      s += `<rect x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" fill="none" stroke="${on ? '#ffeb3b' : '#00e5ff'}" stroke-width="${on ? 3 : 1.5}"/>`;
+      s += `<text x="${x0 + 2}" y="${y0 - 3}" font-size="${fs}" fill="${on ? '#ffeb3b' : '#00e5ff'}" stroke="#000" stroke-width="3" paint-order="stroke">${esc(c.ref)}</text>`;
     }
   if ($('lyVia').checked)
     for (const v of r.vias)
@@ -411,25 +553,79 @@ function drawBoard() {
         <text x="${v.x + 6}" y="${v.y + fs}" font-size="${fs * 0.85}" fill="#ff9dff" stroke="#000" stroke-width="3" paint-order="stroke" opacity="${op(v.net)}">${v.id}</text>`;
   if ($('lyPin').checked)
     for (const p of r.pins) {
-      if (!p.sides.includes(side) && !p.tht) continue;
-      s += `<circle class="isl" data-pin="${esc(p.name)}" cx="${p.x}" cy="${p.y}" r="${ppm * 0.55}" fill="rgba(0,0,0,.01)"
-        stroke="${p.net === state.selNet ? '#ffeb3b' : '#fff'}" stroke-width="${p.net === state.selNet ? 3 : 1.5}" opacity="${op(p.net)}"/>`;
-      s += `<text x="${p.x + ppm * 0.6}" y="${p.y - ppm * 0.5}" font-size="${fs * 0.85}" fill="#ffeb3b" stroke="#000" stroke-width="3" paint-order="stroke" opacity="${op(p.net)}" pointer-events="none">${p.number}</text>`;
+      if (!sides.some((sd) => p.sides.includes(sd)) && !p.tht) continue;
+      const hot = p.net === state.selNet || state.selPins.has(p.name);
+      s += `<circle data-pin="${esc(p.name)}" cx="${p.x}" cy="${p.y}" r="${ppm * (state.selPins.has(p.name) ? 0.9 : 0.55)}" fill="rgba(0,0,0,.01)"
+        stroke="${hot ? '#ffeb3b' : '#fff'}" stroke-width="${hot ? 3 : 1.5}" opacity="${op(p.net, p.name)}"/>`;
+      s += `<text x="${p.x + ppm * 0.6}" y="${p.y - ppm * 0.5}" font-size="${fs * 0.85}" fill="#ffeb3b" stroke="#000" stroke-width="3" paint-order="stroke" opacity="${op(p.net, p.name)}" pointer-events="none">${p.number}</text>`;
     }
   svg.innerHTML = s;
-  svg.querySelectorAll('polygon.isl').forEach((el) => (el.onclick = () => {
-    const i = r.islands.find((x) => x.id === el.dataset.id);
-    selectNet(i.net === state.selNet ? state.selNet : i.net);
-    $('info').innerHTML = `<b>Đảo ${i.id}</b> (mặt ${i.side === 'top' ? 'trên' : 'dưới'}, ${i.area_mm2} mm², net ${i.net})<br>
-      Nối các chân: ${i.pins.join(', ') || '—'}<br>Đi qua linh kiện: ${i.components.join(', ') || '—'}<br>Via: ${i.vias.join(', ') || '—'}`;
-  }));
-  svg.querySelectorAll('circle[data-pin]').forEach((el) => (el.onclick = () => {
-    const p = r.pins.find((x) => x.name === el.dataset.pin);
-    selectNet(p.net);
-    $('info').innerHTML = `<b>Chân ${p.name}</b> (linh kiện ${p.ref || '—'}, chân số ${p.number}${p.tht ? ', xuyên lỗ' : ''}) thuộc net <b>${p.net}</b>,
+  svg.querySelectorAll('polygon.isl').forEach((e) => (e.onclick = () => showIsland(e.dataset.id)));
+  svg.querySelectorAll('circle[data-pin]').forEach((e) => (e.onclick = () => {
+    const p = r.pins.find((x) => x.name === e.dataset.pin);
+    selectNet(p.net === 'NC' ? null : p.net);
+    $('info').innerHTML = `<b>Chân ${esc(p.name)}</b> (linh kiện ${esc(p.ref || '—')}, chân số ${p.number}${p.tht ? ', xuyên lỗ' : ''}) thuộc net <b>${esc(p.net)}</b>,
       nằm trên đảo ${Object.values(p.islands).join(', ') || '—'}`;
   }));
 }
+
+// ----- tìm net / chân / linh kiện
+$('q').onkeydown = (e) => { if (e.key === 'Enter') search($('q').value); };
+$('q').onsearch = () => { if (!$('q').value) selectNet(null); };
+function search(text) {
+  const r = state.result, t = text.trim().toLowerCase();
+  if (!r || !t) return selectNet(null);
+  const net = r.nets.find((n) => n.name.toLowerCase() === t || (n.orig || '').toLowerCase() === t);
+  if (net) return selectNet(net.name);
+  const pin = r.pins.find((p) => p.name.toLowerCase() === t);
+  if (pin) {
+    focusItems(pin.net === 'NC' ? null : pin.net, [pin.name]);
+    return ($('info').innerHTML = `<b>Chân ${esc(pin.name)}</b> thuộc net <b>${esc(pin.net)}</b>`);
+  }
+  const comp = r.components.find((c) => c.ref.toLowerCase() === t);
+  if (comp) {
+    focusItems(null, comp.pins, comp.ref);
+    const nets = [...new Set(r.pins.filter((p) => comp.pins.includes(p.name)).map((p) => `${p.name}→${p.net}`))];
+    return ($('info').innerHTML = `<b>${esc(comp.ref)}</b> ${esc(comp.value || '')}: ${comp.pins.length} chân<br>${esc(nets.join(', '))}`);
+  }
+  const part = r.nets.filter((n) => n.name.toLowerCase().includes(t) || n.pins.some((p) => p.toLowerCase().startsWith(t)));
+  if (part.length === 1) return selectNet(part[0].name);
+  say(part.length ? `Có ${part.length} net khớp "${text}" – gõ đầy đủ hơn (vd U1.7).` : `Không thấy net, chân hay linh kiện "${text}".`, 'wrn');
+}
+
+// ----- đặt tên net: gắn tên vào một chân của net (giữ được khi phân tích lại)
+async function renameNet(name) {
+  const r = state.result, n = r.nets.find((x) => x.name === name);
+  if (!n) return;
+  const v = prompt(`Tên mới cho net ${name} (vd GND, VCC, +5V, CLK).\nĐể trống để trả về tên tự động ${n.orig || name}.`, n.orig && n.orig !== name ? name : '');
+  if (v === null) return;
+  n.pins.forEach((p) => delete state.labels[p]);
+  const anchor = [...n.pins].sort(natural)[0];
+  if (v.trim()) state.labels[anchor] = v.trim();
+  try {
+    const light = { components: r.components, pins: r.pins, islands: r.islands, vias: r.vias, nets: r.nets };
+    const res = await fetch('/api/relabel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                              body: JSON.stringify({ result: light, net_labels: state.labels }) });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || res.statusText);
+    Object.assign(r, j);
+    const newName = r.nets.find((x) => x.pins.includes(anchor)).name;
+    showResult(); selectNet(newName);
+    say(`Đã đổi tên net ${name} thành ${newName}. Nhớ Lưu cấu hình để giữ tên cho lần sau.`);
+  } catch (err) { say(err.message, 'err'); }
+}
+
+// ----- thu phóng schematic
+function applyZoom() {
+  const svg = $('sch').querySelector('svg');
+  if (!svg) return;
+  const w = +svg.getAttribute('width') || svg.viewBox.baseVal.width;
+  svg.style.width = state.schZoom === 'fit' ? '100%' : `${w * state.schZoom}px`;
+  svg.style.height = 'auto';
+}
+$('zIn').onclick = () => { state.schZoom = (state.schZoom === 'fit' ? 1 : state.schZoom) * 1.25; applyZoom(); };
+$('zOut').onclick = () => { state.schZoom = (state.schZoom === 'fit' ? 1 : state.schZoom) / 1.25; applyZoom(); };
+$('zFit').onclick = () => { state.schZoom = 'fit'; applyZoom(); };
 
 // ======================================================================= tải file
 function download(name, data, type) {
@@ -449,6 +645,8 @@ $('dlCsv').onclick = () => {
 $('dlNet').onclick = () => download('netlist.net', state.result.kicad_netlist, 'text/plain');
 $('dlSvg').onclick = () => download('schematic.svg', state.result.schematic_wired_svg, 'image/svg+xml');
 $('dlOv').onclick = async () => {
-  const b = await (await fetch('data:image/jpeg;base64,' + state.result.overlays[state.rside])).blob();
-  download(`chu_thich_${state.rside}.jpg`, b);
+  const side = state.rside === 'bottom' ? 'bottom' : 'top';
+  const b = await (await fetch('data:image/jpeg;base64,' + state.result.overlays[side])).blob();
+  download(`chu_thich_${side}.jpg`, b);
 };
+updateSteps();
