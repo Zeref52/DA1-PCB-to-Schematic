@@ -197,7 +197,7 @@ def api_relabel():
     if not all(k in res for k in ('components', 'pins', 'nets')):
         return jsonify(error='Thiếu kết quả phân tích (components, pins, nets)'), 400
     try:
-        r = apply_net_labels({k: res.get(k, []) for k in ('components', 'pins', 'islands', 'vias', 'nets')},
+        r = apply_net_labels({k: res.get(k, []) for k in ('components', 'pins', 'islands', 'vias', 'nets', 'bridges')},
                              body.get('net_labels'))
         out = _finish(r)
     except (KeyError, TypeError) as e:

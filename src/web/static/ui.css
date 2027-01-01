@@ -149,6 +149,8 @@ tr.sel td { background: var(--mask-l); }
 .checks li.warn { background: var(--warn-l); color: var(--warn); }
 .checks li.info { background: var(--info-l); color: var(--info); }
 .checks li .msg { color: var(--ink); }
+.checks .fixbtn { margin-left: 6px; padding: 2px 10px; font-size: 12px; border-color: var(--copper); color: var(--copper-d); background: #fff; }
+.checks .fixbtn:hover { background: var(--copper-l); }
 .checks .ok { background: var(--mask-l); color: var(--mask); cursor: default; }
 .schhead { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 18px 0 8px; }
 .schhead .dl { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }

@@ -10,7 +10,7 @@ const state = {
   edits: { top: [], bottom: [] }, // nét cọ: {mode:'add'|'erase', r, points:[[x,y]...]} (px ảnh đã nắn)
   sel: -1, result: null, rside: 'top', selNet: null, netColor: {},
   labels: {},                     // tên net gắn theo chân: {'U1.7': 'GND'}
-  selPins: new Set(), selComp: null, schZoom: 1,
+  selPins: new Set(), selComp: null, schZoom: 1, fixPreview: null,
 };
 
 // ======================================================================= thông báo, trạng thái bận, thanh bước
@@ -29,7 +29,7 @@ async function busy(btn, fn) {
 function updateSteps() {
   const done = [
     !!(state.photos.top || state.photos.bottom),
-    !!state.flat,
+    !!state.flat || !!state.result,
     state.components.some((c) => !c.suggested),
     !!state.result,
   ];
@@ -379,6 +379,9 @@ $('btnAnalyze').onclick = () => busy($('btnAnalyze'), async () => {
                'Nếu phân tích ngay, mọi chân sẽ bị coi là điểm đo (TP) và schematic sẽ trống.\nVẫn phân tích?')) return;
   const nSug = state.components.filter((c) => c.suggested).length;
   if (nSug && !confirm(`Còn ${nSug} hộp gợi ý chưa đặt tên (R?1, C?2…).\nVẫn phân tích với tên tạm?`)) return;
+  await runAnalyze();
+});
+async function runAnalyze() {
   try {
     const r = await post('/api/analyze-images');
     state.result = r; state.selNet = null; state.selPins = new Set(); state.selComp = null;
@@ -388,7 +391,7 @@ $('btnAnalyze').onclick = () => busy($('btnAnalyze'), async () => {
     updateSteps();
     $('result').scrollIntoView({ behavior: 'smooth' });
   } catch (err) { say(err.message, 'err'); }
-});
+}
 
 // ----- cách xem: một mặt, hai mặt cạnh nhau, nhìn xuyên (chồng hai mặt)
 const MODES = { rTop: 'top', rBot: 'bottom', rBoth: 'both', rXray: 'xray' };
@@ -461,12 +464,16 @@ function renderChecks() {
   $('nChecks').textContent = cs.length ? bad || '✓' : '✓';
   $('nChecks').classList.toggle('zero', !bad);
   $('checks').innerHTML = cs.length ? cs.map((c, k) =>
-    `<li class="${c.level}" data-k="${k}" tabindex="0"><span class="lv">${LV[c.level]}</span><span class="msg">${esc(c.msg)}</span></li>`).join('')
+    `<li class="${c.level}" data-k="${k}" tabindex="0"><span class="lv">${LV[c.level]}</span><span class="msg">${esc(c.msg)}</span>` +
+    (c.fix ? ` <button class="fixbtn" data-fix="${k}">Nối thử</button>` : '') + '</li>').join('')
     : '<li class="ok">Không phát hiện lỗi: mọi linh kiện 2 chân không bị chập, không có net chỉ 1 chân, không có chân hở.</li>';
   $('checks').querySelectorAll('li[data-k]').forEach((li) => {
     li.onclick = li.onkeydown = (ev) => {
       if (ev.type === 'keydown' && ev.key !== 'Enter') return;
       const c = cs[+li.dataset.k];
+      if (ev.target.dataset.fix) return tryFix(c);
+      state.fixPreview = c.fix || null;
+      if (c.fix && (state.rside === 'top' || state.rside === 'bottom') && state.rside !== c.fix.side && state.result.images[c.fix.side]) setMode(c.fix.side);
       $('checks').querySelectorAll('li').forEach((x) => x.classList.toggle('sel', x === li));
       focusItems(c.net, c.pins, c.refs && c.refs.length === 1 && !c.net ? c.refs[0] : null);
       $('info').innerHTML = `<b>${LV[c.level]}</b>: ${esc(c.msg)}` + (c.pins.length ? `<br>Chân liên quan: ${esc(c.pins.join(', '))}` : '');
@@ -479,13 +486,22 @@ function renderSch() {
   applyZoom();
 }
 
+async function tryFix(c) {
+  const f = c.fix;
+  state.edits[f.side].push({ mode: f.mode, r: f.r, points: f.points.map((p) => p.slice()) });
+  state.fixPreview = null;
+  drawFlat();
+  await busy(null, runAnalyze);
+  say(`Đã tô đồng nối ${c.pins.join(' – ')} rồi phân tích lại. Nếu sai: bước 3, chọn mặt ${f.side === 'top' ? 'Trên' : 'Dưới'}, bấm Hoàn tác nét cọ.`);
+}
+
 // ----- tô sáng đồng bộ: bảng net, ảnh (mọi mặt đang xem), schematic
 function focusItems(net, pins, comp) {
   state.selNet = net || null; state.selPins = new Set(pins || []); state.selComp = comp || null;
   syncHighlight();
 }
 function selectNet(name) {
-  state.selNet = name || null; state.selPins = new Set(); state.selComp = null;
+  state.selNet = name || null; state.selPins = new Set(); state.selComp = null; state.fixPreview = null;
   if (name) {
     const n = state.result.nets.find((x) => x.name === name);
     if (n) $('info').innerHTML = `<b>${esc(n.name)}</b> nối ${n.pins.length} chân: ${esc(n.pins.join(', '))}<br>Linh kiện: ${esc(n.components.join(', '))}<br>Đường đi: ${esc(n.route_text)}`;
@@ -559,6 +575,12 @@ function drawBoard(el, view) {
         stroke="${hot ? '#ffeb3b' : '#fff'}" stroke-width="${hot ? 3 : 1.5}" opacity="${op(p.net, p.name)}"/>`;
       s += `<text x="${p.x + ppm * 0.6}" y="${p.y - ppm * 0.5}" font-size="${fs * 0.85}" fill="#ffeb3b" stroke="#000" stroke-width="3" paint-order="stroke" opacity="${op(p.net, p.name)}" pointer-events="none">${p.number}</text>`;
     }
+  const fx = state.fixPreview;
+  if (fx && sides.includes(fx.side)) {
+    const [[x1, y1], [x2, y2]] = fx.points;
+    s += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#ff9a3c" stroke-width="${Math.max(3, fx.r * 2)}" stroke-dasharray="6 4" stroke-linecap="round" opacity=".95"/>
+      <circle cx="${(x1 + x2) / 2}" cy="${(y1 + y2) / 2}" r="${ppm * 2.2}" fill="none" stroke="#ff9a3c" stroke-width="2"/>`;
+  }
   svg.innerHTML = s;
   svg.querySelectorAll('polygon.isl').forEach((e) => (e.onclick = () => showIsland(e.dataset.id)));
   svg.querySelectorAll('circle[data-pin]').forEach((e) => (e.onclick = () => {
@@ -603,7 +625,7 @@ async function renameNet(name) {
   const anchor = [...n.pins].sort(natural)[0];
   if (v.trim()) state.labels[anchor] = v.trim();
   try {
-    const light = { components: r.components, pins: r.pins, islands: r.islands, vias: r.vias, nets: r.nets };
+    const light = { components: r.components, pins: r.pins, islands: r.islands, vias: r.vias, nets: r.nets, bridges: r.bridges || [] };
     const res = await fetch('/api/relabel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                               body: JSON.stringify({ result: light, net_labels: state.labels }) });
     const j = await res.json();

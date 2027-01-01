@@ -57,10 +57,23 @@ def check_nets(result, big_min=12, big_frac=0.3):
                                  'đồng bị dính; kiểm tra mặt nạ đồng quanh linh kiện.', n, ps, [c['ref']]))
 
     n_comp_pins = max(1, len(comp_pins))
+    bridged, pairs = set(), set()
+    for b in result.get('bridges') or []:           # gợi ý nối chỗ vệt in lụa cắt đường đồng (nhánh ảnh)
+        if b['pin'] not in pin_net or b['to_pin'] not in pin_net or pin_net[b['pin']] == pin_net[b['to_pin']] \
+                or (b['to_pin'], b['pin']) in pairs:       # cặp hai chiều A→B, B→A chỉ báo một lần
+            continue
+        pairs.add((b['pin'], b['to_pin']))
+        bridged.update((b['pin'], b['to_pin']))
+        side = 'trên' if b['side'] == 'top' else 'dưới'
+        out.append(dict(_item('warn', 'bridge', f"{b['pin']} đang nằm một mình, có thể bị vệt in lụa cắt khỏi net "
+                              f"{pin_net[b['to_pin']]} (có {b['to_pin']}) – khe {b['gap_mm']} mm ở mặt {side}. Xem đường nét đứt "
+                              'trên ảnh; nếu đúng, bấm Nối thử để tô đồng và phân tích lại.',
+                              pin_net[b['pin']], [b['pin'], b['to_pin']], [b['pin'].split('.')[0]]),
+                        fix={'side': b['side'], 'mode': 'add', 'r': b['r'], 'points': b['points']}))
     lone = defaultdict(list)                       # net 1 chân, gom theo linh kiện cho đỡ rối
     for n in nets:
         real = [p for p in n['pins'] if p in comp_pins]
-        if len(real) == 1 and len(n['pins']) == 1:
+        if len(real) == 1 and len(n['pins']) == 1 and real[0] not in bridged:
             lone[real[0].split('.')[0]].append((real[0], n['name']))
         if len(n['pins']) > max(big_min, big_frac * n_comp_pins) and not _is_supply(n['name']):
             out.append(_item('warn', 'big', f"Net {n['name']} nối {len(n['pins'])} chân – nếu không phải GND/nguồn thì có thể "

@@ -13,7 +13,7 @@ import numpy as np
 from collections import Counter, defaultdict
 
 from .align import rectify_pair
-from .segment import DEFAULT_PARAMS, rectify, output_size, segment, apply_edits, islands as label_islands
+from .segment import DEFAULT_PARAMS, rectify, output_size, segment, apply_edits, islands as label_islands, _disk
 
 
 # ----------------------------------------------------------------------------- tiện ích
@@ -364,8 +364,72 @@ def analyze(top_img, bottom_img, corners, components, board_mm=None, params=None
         'islands': sorted(isl.values(), key=lambda i: (i['side'] != 'top', int(i['id'][1:]))),
         'vias': [{'id': v['id'], 'x': v['x'], 'y': v['y'], 'r': v['r'], 'islands': v['island_ids'], 'net': v['net']} for v in vias],
         'nets': nets,
+        'bridges': _bridges(sides, pins, ppm),
         '_sides': sides,          # dùng nội bộ để vẽ ảnh chú thích, không trả qua API
     }
+
+
+def _bridges(sides, pins, ppm, max_gap_mm=1.2, min_cover=0.6):
+    """Gợi ý nối chỗ đường đồng bị vệt in lụa cắt đứt.
+    Với mỗi chân linh kiện nằm một mình một net (net 1 chân), tìm đảo đồng gần nhất thuộc net khác (có chân linh kiện)
+    mà khe hở giữa hai bên ngắn (≤ max_gap_mm) và phần lớn khe (≥ min_cover) là vệt in lụa hoặc đồng – tức là đồng có
+    thể vẫn chạy bên dưới nét in lụa. Khe là nền trống (khoảng cách an toàn thật giữa hai đường mạch) thì không gợi ý.
+    Trả về [{'side', 'pin', 'to_pin', 'gap_mm', 'r', 'points': [[x, y], [x, y]]}] – người dùng bấm "Nối thử" mới áp dụng."""
+    count = Counter(q['net'] for q in pins)
+    by_isl = defaultdict(list)
+    for q in pins:
+        if q['ref']:
+            for s_, l in q['islands'].items():
+                by_isl[(s_, l)].append(q)
+    out, rad = [], int(round(max_gap_mm * ppm))
+    for q in pins:
+        if not q['ref'] or q['net'] == 'NC' or count[q['net']] != 1:
+            continue
+        best = None
+        for side, l in q['islands'].items():
+            sd = sides[side]
+            lab, silk = sd['lab'], sd['seg']['silk']
+            ys, xs = np.nonzero(lab == l)
+            if not len(xs):
+                continue
+            y0, y1 = max(0, ys.min() - rad), min(lab.shape[0], ys.max() + rad + 1)
+            x0, x1 = max(0, xs.min() - rad), min(lab.shape[1], xs.max() + rad + 1)
+            roi = lab[y0:y1, x0:x1]
+            me = (roi == l).astype(np.uint8)
+            dist = cv2.distanceTransform(1 - me, cv2.DIST_L2, 3)
+            near = (dist <= rad) & (roi > 0) & (roi != l)
+            glare = sd['seg'].get('glare')
+            passable = cv2.dilate(silk[y0:y1, x0:x1], _disk(2)) > 0
+            if glare is not None:
+                passable &= glare[y0:y1, x0:x1] == 0
+            for l2 in np.unique(roi[near]):
+                owners = [o for o in by_isl.get((side, int(l2)), []) if o['net'] != q['net']]
+                if not owners:
+                    continue
+                cand = near & (roi == l2)
+                k = int(np.argmin(np.where(cand, dist, np.inf)))
+                by, bx = divmod(k, roi.shape[1])
+                my, mx = np.nonzero(me)
+                j = int(np.argmin((mx - bx) ** 2 + (my - by) ** 2))
+                ax, ay = int(mx[j]), int(my[j])
+                n = max(2, int(np.hypot(bx - ax, by - ay)))
+                tx = np.linspace(ax, bx, n).round().astype(int)
+                ty = np.linspace(ay, by, n).round().astype(int)
+                lane = roi[ty, tx]
+                gapmask = (lane != l) & (lane != l2)              # phần khe thật sự (bỏ hai đầu nằm trên đồng)
+                if (lane[gapmask] > 0).any():                     # khe cắt qua đảo đồng thứ ba → không nối
+                    continue
+                cover = float(passable[ty, tx][gapmask].mean()) if gapmask.any() else 1.0
+                gap = float(np.hypot(bx - ax, by - ay)) / ppm
+                if cover < min_cover or gap > max_gap_mm:
+                    continue
+                if best is None or (cover, -gap) > (best['cover'], -best['gap_mm']):
+                    best = {'cover': round(cover, 2), 'side': side, 'pin': q['name'], 'to_pin': sorted(o['name'] for o in owners)[0],
+                            'gap_mm': round(gap, 2), 'r': max(2, int(round(0.25 * ppm))),
+                            'points': [[ax + x0, ay + y0], [int(bx) + x0, int(by) + y0]]}
+        if best:
+            out.append(best)
+    return out
 
 
 def _route(name, g, vias, isl):

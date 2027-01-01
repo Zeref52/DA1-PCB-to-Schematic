@@ -131,3 +131,27 @@ def test_relabel_twice_starts_from_original_names():
     assert {p['name']: p['net'] for p in b['pins']}['R1.1'] == 'VCC' and b['islands'][0]['net'] == 'VCC'
     c = apply_net_labels(b, {})
     assert [n['name'] for n in c['nets']] == ['N1', 'N2'] and c['vias'][0]['net'] == 'N1'
+
+
+def test_bridge_suggestion_becomes_fixable_item_and_replaces_single():
+    comps = [{'ref': 'R1', 'pins': ['R1.1', 'R1.2']}, {'ref': 'R2', 'pins': ['R2.1', 'R2.2']}, {'ref': 'R3', 'pins': ['R3.1', 'R3.2']}]
+    nets = [{'name': 'N1', 'pins': ['R1.1']}, {'name': 'N2', 'pins': ['R2.1', 'R3.1']},
+            {'name': 'N3', 'pins': ['R1.2', 'R2.2', 'R3.2']}]
+    r = _r(comps, nets)
+    r['bridges'] = [{'side': 'top', 'pin': 'R1.1', 'to_pin': 'R2.1', 'gap_mm': 0.4, 'r': 4, 'cover': 0.9,
+                     'points': [[10, 10], [20, 10]]}]
+    out = check_nets(r)
+    br = [c for c in out if c['code'] == 'bridge']
+    assert len(br) == 1 and br[0]['pins'] == ['R1.1', 'R2.1'] and 'N2' in br[0]['msg']
+    assert br[0]['fix'] == {'side': 'top', 'mode': 'add', 'r': 4, 'points': [[10, 10], [20, 10]]}
+    assert not [c for c in out if c['code'] == 'single']
+
+
+def test_mutual_bridge_reported_once():
+    comps = [{'ref': 'R1', 'pins': ['R1.1', 'R1.2']}, {'ref': 'R2', 'pins': ['R2.1', 'R2.2']}]
+    nets = [{'name': 'N1', 'pins': ['R1.1']}, {'name': 'N2', 'pins': ['R2.1']}, {'name': 'N3', 'pins': ['R1.2', 'R2.2']}]
+    r = _r(comps, nets)
+    mk = lambda a, b: {'side': 'top', 'pin': a, 'to_pin': b, 'gap_mm': 0.3, 'r': 3, 'points': [[0, 0], [5, 0]]}
+    r['bridges'] = [mk('R1.1', 'R2.1'), mk('R2.1', 'R1.1')]
+    codes_ = [c['code'] for c in check_nets(r)]
+    assert codes_.count('bridge') == 1 and 'single' not in codes_

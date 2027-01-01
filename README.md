@@ -35,12 +35,20 @@ pip install -r requirements.txt
 2. Bấm 4 góc bo trên mỗi ảnh (trên-trái → trên-phải → dưới-phải → dưới-trái). Có kính lúp, kéo để chỉnh.
 3. Nắn thẳng ảnh; kiểm tra mặt nạ đồng, chỉnh ngưỡng/kênh màu nếu cần.
 4. Khoanh từng linh kiện và đặt tên (R1, U1…); bấm chọn chân 1 nếu cần; dùng cọ tô/xoá đồng để sửa chỗ nhận sai.
-5. Phân tích → xem đảo đồng (T1… mặt trên, B1… mặt dưới), via (V1…), net (N1…), đường đi, schematic; tải JSON/CSV/SVG.
+5. Phân tích → xem đảo đồng (T1… mặt trên, B1… mặt dưới), via (V1…), net (N1…), đường đi, schematic; tải JSON/CSV/SVG/netlist KiCad.
+6. Tab **Kiểm tra** (giống ERC/DRC): báo linh kiện 2 chân bị chập, net chỉ 1 chân, chân hở, net lớn bất thường, chân chưa thuộc
+   linh kiện. Bấm một dòng để tô sáng chỗ lỗi; dòng **gợi ý nối** (đường đồng bị vệt in lụa cắt) có nút *Nối thử* để tô đồng và
+   phân tích lại.
+7. Xem bo theo **Trên / Dưới / Hai mặt** (cạnh nhau, tô sáng đồng bộ) hoặc **Nhìn xuyên** (chồng mặt dưới lên mặt trên, kéo thanh
+   độ trong). Ô tìm kiếm nhận tên net, chân (U1.7) hoặc linh kiện (U1).
+8. Bấm ✎ cạnh net để đặt tên (GND, VCC, +5V…): schematic vẽ ký hiệu mass/nguồn, netlist dùng tên mới. Tên gắn vào chân nên
+   phân tích lại vẫn giữ; nhớ **Lưu cấu hình** để dùng lần sau.
 
 ## Cấu trúc mã nguồn
 
 ```
-src/core/        nhánh Gerber: loader, geometry (đảo đồng), netlist (tìm net, gán linh kiện), evaluate (chấm điểm)
+src/core/        nhánh Gerber: loader, geometry (đảo đồng), netlist (tìm net, gán linh kiện), evaluate (chấm điểm),
+                 check (kiểm tra netlist, đặt tên net – dùng chung hai nhánh), export (netlist KiCad)
 src/image/       nhánh ảnh: segment (nắn thẳng, tách đồng/pad/lỗ), analyze (ghép hai mặt, đánh số, đường đi), render (ảnh chú thích)
 src/schematic/   render (schematic nhãn net), wired (schematic có dây nối)
 src/web/         Flask API + giao diện
